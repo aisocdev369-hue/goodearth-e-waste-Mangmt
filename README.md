@@ -1,42 +1,73 @@
-# GoodEarth E-waste and IT Maintenance
+# GoodEarth EcoTechOps
 
-A small internal app for tracking e-waste disposal and recurring IT maintenance. It uses Python's standard library and SQLite, so there are no third-party packages or database service to install.
+GoodEarth EcoTechOps brings e-waste disposal, asset inventory, fault reports, and scheduled IT maintenance together in one app. It uses Python 3's standard library and SQLite; there are no third-party Python packages.
 
 ## Stack
 
-| Layer | Choice | Why |
-| --- | --- | --- |
-| Language | Python 3, standard library only | Minimal dependencies and simple deployment |
-| Web server | `http.server.ThreadingHTTPServer` | Enough for a small, low-traffic internal tool |
-| Database | SQLite at `data/itops.db` | Single-host storage with no separate database service |
-| Frontend | Server-rendered HTML with inline CSS | No JavaScript build or frontend dependencies |
-| Login | HTTP Basic auth, one shared `admin` account | Lightweight access gate for a trusted internal deployment |
-| Reports | CSV export using Python's `csv` module | Opens in common spreadsheet applications |
-| Codespaces | `run.sh` | Generates a local password and starts the app |
-| Ubuntu | Planned `install.sh` deployment | Intended to configure systemd, UFW, and a daily backup |
+| Layer | Choice |
+| --- | --- |
+| Language | Python 3, standard library only |
+| Web server | `http.server.ThreadingHTTPServer` |
+| Database | SQLite (`data/itops.db`) |
+| Frontend | Server-rendered HTML with inline CSS and a small password show/hide script |
+| Authentication | Individual accounts, PBKDF2-hashed passwords, expiring sessions |
+| Reports | Printable HTML and CSV via Python's `csv` module |
+| Codespaces | `run.sh` |
+| Ubuntu | `install.sh`, systemd service, UFW loopback rule, daily cron backup |
 
-## Run in GitHub Codespaces
-
-Run:
+## GitHub Codespaces
 
 ```sh
 sh run.sh
 ```
 
-The script creates a password in `.password` if one does not exist, starts the server on port 8090, and prints the login. Open port 8090 in the Codespaces **Ports** tab and keep its visibility **Private**. The app uses the `admin` username.
+On first run, the script creates an Admin account and prints a one-time temporary password. Sign in as `admin` and change it before continuing. Open port 8090 in the Codespaces **Ports** tab and keep it **Private**. To reset the Admin password later:
 
-Data is stored in `data/itops.db`; both the database directory and password file are excluded from Git.
+```sh
+python3 app.py reset-admin admin
+```
 
-## What it tracks
+The command prints a temporary password once; the next sign-in must change it.
 
-- E-waste assets, data-wipe details, recycler, certificates, and disposal status.
-- Recurring maintenance tasks, due dates, owners, and completion logs.
-- Date-filtered maintenance and e-waste reports with CSV downloads.
-- Local SQLite backups via `python3 app.py backup`, retaining up to 30 dated backups in `data/backups/`.
+## Ubuntu
 
-## Deployment and security notes
+From the project directory, run:
 
-This stack is aimed at a small, trusted, single-host deployment. `http.server` is not a production application server, and a shared Basic-auth account does not provide per-user identity or auditability. Do not expose the app directly to the public internet. For an Ubuntu host, put it behind a TLS-terminating reverse proxy, restrict network access with UFW, and run it as a dedicated unprivileged user.
+```sh
+sudo sh install.sh
+```
 
-The Ubuntu `install.sh` setup is not included yet. Before using this app for important records, arrange automated daily backups and test that they can be restored. Keep backups off the host as well if the records need disaster recovery.
-commit 
+The installer creates a dedicated `itops` service account, installs the app under `/opt/itops`, stores data under `/var/lib/itops`, configures systemd and a daily 02:15 SQLite backup, and adds a UFW loopback rule for port 8090. The service listens only on `127.0.0.1`; configure a TLS reverse proxy before granting remote access. The installer does not enable UFW, to avoid unexpectedly blocking SSH. If UFW is not installed, install it before running the installer.
+
+Reset the Ubuntu Admin password with:
+
+```sh
+sudo -u itops env ITOPS_DATA=/var/lib/itops python3 /opt/itops/app.py reset-admin admin
+```
+
+## Accounts and roles
+
+Users can request an account from the sign-in page. Registrations are inactive until an Admin approves them, assigns a role and confirms the department. Admins can update, disable, re-enable, and issue one-time temporary passwords for accounts.
+
+- **Admin:** users, settings, all records, reports, backups, and audit log.
+- **IT Engineer:** assets, e-waste, maintenance, requests, and reports.
+- **Manager:** dashboards, reports, and disposal approval or rejection.
+- **Department User:** submit faults and pickup requests, and view requests belonging to their assigned department.
+
+Sessions expire after 30 minutes of inactivity. Five failed sign-ins lock an account for 15 minutes. Passwords are PBKDF2-hashed; all forms, including login and registration, require CSRF tokens.
+
+## Data and backups
+
+Existing `ewaste`, `task`, and `log` rows are retained. The app adds schema fields and inventory links in place; before the first legacy migration it creates a SQLite snapshot in `data/backups/`. Legacy e-waste and maintenance assets are backfilled into inventory.
+
+On Ubuntu, the installer copies the project database into `/var/lib/itops/itops.db` with SQLite's backup API only when that destination database does not already exist. Existing target data is not overwritten.
+
+The app stores uploaded recycler certificates in `data/certificates/` and asset documents in `data/asset-files/`. Admins and IT Engineers can attach PDF, image, Office, TXT, or CSV files (up to 5 MB) to inventory assets; attached files are available from the asset record and included in backup ZIPs. Admins can create and download backup ZIPs containing the SQLite database and uploaded files. Scheduled backups are retained up to 30 files; keep a separate off-host copy for disaster recovery. A manual backup can be created with:
+
+```sh
+python3 app.py backup
+```
+
+## Security and operations
+
+This is intended for a small, trusted, single-host deployment. `http.server` is not a production-grade application server. Do not expose it directly to the public internet: use HTTPS at a reverse proxy, restrict network access with a firewall, and keep Codespaces port visibility private. The Ubuntu systemd service binds to loopback and sets secure session cookies.
