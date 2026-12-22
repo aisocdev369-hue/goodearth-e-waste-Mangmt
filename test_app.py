@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import zipfile
 from contextlib import closing
@@ -58,7 +59,7 @@ class ITOpsTests(unittest.TestCase):
         request_headers = dict(headers or {})
         body = None
         if fields is not None:
-            body = urllib.parse.urlencode(fields)
+            body = urllib.parse.urlencode(fields, doseq=True)
             request_headers["Content-Type"] = "application/x-www-form-urlencoded"
         if user:
             request_headers["Cookie"] = f"itops_session={self.tokens[user][0]}"
@@ -166,6 +167,312 @@ class ITOpsTests(unittest.TestCase):
         status, _, ewaste_form = self.request("/ewaste/new", user="engineer")
         self.assertEqual(status, 200)
         self.assertIn(f"<option value='{asset['id']}'>LT-UP-1 - Uploaded laptop</option>", ewaste_form)
+        self.assertIn("<option value='other'>Other asset (manual entry)</option>", ewaste_form)
+
+    def test_manual_asset_can_be_submitted_for_disposal_without_inventory_record(self):
+        self.add_user("engineer", "IT Engineer")
+        status, _, form = self.request("/ewaste/new", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("data-manual-asset-select", form)
+        self.assertIn("data-manual-asset-fields", form)
+
+        fields = {
+            "csrf": self.tokens["engineer"][1], "asset_id": "other",
+            "manual_asset_tag": "", "manual_item": "",
+            "reason": "Retired equipment not in inventory", "data_bearing": "No",
+            "entry_date": str(app.dt.date.today()),
+        }
+        status, _, error = self.request("/ewaste/save", "POST", "engineer", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("Enter an asset tag and name for the manual asset.", error)
+
+        fields.update({
+            "manual_asset_tag": "OTHER-001", "manual_item": "Meeting room projector",
+            "manual_serial": "PRJ-001", "manual_department": "Facilities",
+            "manual_location": "Conference room", "reason": "End of service life",
+        })
+        status, _, result = self.request("/ewaste/save", "POST", "engineer", fields)
+        self.assertEqual(status, 303, result)
+        disposal = app.q("SELECT * FROM ewaste WHERE asset_tag='OTHER-001'")[0]
+        self.assertIsNone(disposal["asset_id"])
+        self.assertEqual(
+            (disposal["item"], disposal["serial"], disposal["department"], disposal["location"]),
+            ("Meeting room projector", "PRJ-001", "Facilities", "Conference room"),
+        )
+        self.assertEqual(app.q("SELECT COUNT(*) AS n FROM assets")[0]["n"], 0)
+
+        status, _, edit = self.request(f"/ewaste?id={disposal['id']}", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("<option value='other' selected>Other asset (manual entry)</option>", edit)
+        self.assertIn("id='manual_asset_tag' name='manual_asset_tag' type='text' value='OTHER-001'", edit)
+        fields.update({"id": disposal["id"], "manual_item": "Updated projector name"})
+        status, _, result = self.request("/ewaste/save", "POST", "engineer", fields)
+        self.assertEqual(status, 303, result)
+        updated = app.q("SELECT item FROM ewaste WHERE id=?", (disposal["id"],))[0]
+        self.assertEqual(updated["item"], "Updated projector name")
+
+    def test_asset_inventory_csv_import(self):
+        self.add_user("engineer", "IT Engineer")
+        status, _, inventory = self.request("/assets", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("Import assets from CSV", inventory)
+        self.assertLess(inventory.index("Import assets from CSV"), inventory.index("<form method='post' action='/asset/save'"))
+
+        status, headers, template = self.request("/assets/import-template.csv", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("text/csv", headers["Content-Type"])
+        self.assertIn("asset_tag,name,category,serial,department,location,status,assigned_to", template)
+
+        boundary = "asset-import-boundary"
+        csv_data = (
+            "id,asset_code,asset_type,serial_no,department,location,status,assigned_user,"
+            "condition,cost,manufacturer,model,os,processor,purchase_date,ram,storage\n"
+            "101,LT-CSV-1,Laptop,SN-1,IT,Office,Checked,Alex,Good,1200,Acme,Model X,"
+            "Linux,Core i5,2025-01-02,16 GB,512 GB\n"
+            "102,MN-CSV-2,Monitor,SN-2,Finance,Floor 2,recycled,Sam,Fair,300,DisplayCo,"
+            "Wide 2,Windows 11,Ryzen 5,2024-06-15,8 GB,1 TB\n"
+        ).encode()
+
+        def part(name, value, filename=None, content_type=None):
+            disposition = f'form-data; name="{name}"'
+            if filename:
+                disposition += f'; filename="{filename}"'
+            headers = f"--{boundary}\r\nContent-Disposition: {disposition}\r\n"
+            if content_type:
+                headers += f"Content-Type: {content_type}\r\n"
+            return (headers + "\r\n").encode() + value + b"\r\n"
+
+        body = (
+            part("csrf", self.tokens["engineer"][1].encode())
+            + part("inventory_file", csv_data, "assets.csv", "text/csv")
+            + f"--{boundary}--\r\n".encode()
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        conn.request(
+            "POST", "/assets/import", body=body,
+            headers={
+                "Cookie": f"itops_session={self.tokens['engineer'][0]}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+        )
+        response = conn.getresponse()
+        status, location = response.status, response.getheader("Location")
+        conn.close()
+        self.assertEqual(status, 303)
+        self.assertIn("2+assets+imported", location)
+        rows = app.q(
+            "SELECT asset_tag,name,category,serial,department,status,assigned_to,condition,cost,"
+            "manufacturer,model,operating_system,processor,purchase_date,memory,storage "
+            "FROM assets ORDER BY asset_tag"
+        )
+        self.assertEqual(
+            [tuple(row) for row in rows],
+            [
+                ("LT-CSV-1", "Laptop", "Laptop", "SN-1", "IT", "In service", "Alex", "Good", "1200",
+                 "Acme", "Model X", "Linux", "Core i5", "2025-01-02", "16 GB", "512 GB"),
+                ("MN-CSV-2", "Monitor", "Monitor", "SN-2", "Finance", "Recycled", "Sam", "Fair", "300",
+                 "DisplayCo", "Wide 2", "Windows 11", "Ryzen 5", "2024-06-15", "8 GB", "1 TB"),
+            ],
+        )
+        self.assertNotIn(101, {row["id"] for row in app.q("SELECT id FROM assets")})
+
+    def test_asset_inventory_csv_import_renames_existing_and_repeated_tags(self):
+        self.add_user("engineer", "IT Engineer")
+        app.run(
+            "INSERT INTO assets(asset_tag,name,created_at,updated_at) VALUES('LT-EXIST','Existing',?,?)",
+            (app.now_text(), app.now_text()),
+        )
+        app.run(
+            "INSERT INTO assets(asset_tag,name,created_at,updated_at) VALUES('LT-EXIST-2','Existing suffix',?,?)",
+            (app.now_text(), app.now_text()),
+        )
+        boundary = "asset-import-boundary"
+        csv_data = (
+            b"asset_tag,name\n"
+            b"LT-NEW,New laptop\n"
+            b"LT-EXIST,Existing tag import\n"
+            b"LT-EXIST,Repeated import tag\n"
+            b"LT-NEW,Repeated new tag\n"
+        )
+        body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n"
+            f"{self.tokens['engineer'][1]}\r\n".encode()
+            + f"--{boundary}\r\nContent-Disposition: form-data; name=\"inventory_file\"; filename=\"assets.csv\"\r\n"
+              "Content-Type: text/csv\r\n\r\n".encode()
+            + csv_data
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        conn.request(
+            "POST", "/assets/import", body=body,
+            headers={
+                "Cookie": f"itops_session={self.tokens['engineer'][0]}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+        )
+        response = conn.getresponse()
+        status, location = response.status, response.getheader("Location")
+        conn.close()
+        self.assertEqual(status, 303)
+        self.assertIn("4+assets+imported", location)
+        self.assertIn("3+duplicate+tags+renamed", location)
+        rows = app.q("SELECT asset_tag,name FROM assets ORDER BY asset_tag")
+        self.assertEqual(
+            {row["asset_tag"]: row["name"] for row in rows},
+            {
+                "LT-EXIST": "Existing",
+                "LT-EXIST-2": "Existing suffix",
+                "LT-NEW": "New laptop",
+                "LT-EXIST-3": "Existing tag import",
+                "LT-EXIST-4": "Repeated import tag",
+                "LT-NEW-2": "Repeated new tag",
+            },
+        )
+        audit = app.q("SELECT details FROM audit_log WHERE action='import'")[0]
+        self.assertIn('"from": "LT-EXIST", "to": "LT-EXIST-3"', audit["details"])
+
+    def test_maintenance_task_category_options_and_other_issue_note(self):
+        self.add_user("engineer", "IT Engineer")
+        asset_id, _ = app.run(
+            "INSERT INTO assets(asset_tag,name,created_at,updated_at) VALUES('LT-TASK','Task laptop',?,?)",
+            (app.now_text(), app.now_text()),
+        )
+        status, _, page = self.request("/tasks", user="engineer")
+        self.assertEqual(status, 200)
+        for label in (
+            "Software (OS) &amp; Application upgrade",
+            "Network &amp; WiFi",
+            "Hardware &amp; Spare Parts replacements",
+            "Other issue",
+        ):
+            self.assertIn(label, page)
+        self.assertIn("Notes (required for Other issue)", page)
+
+        fields = {
+            "csrf": self.tokens["engineer"][1], "asset_id": asset_id, "title": "Investigate device",
+            "category": "Other issue", "notes": "", "every_days": "30",
+            "next_due": "2026-12-30", "owner": "Alex", "active": "Yes",
+        }
+        status, _, error = self.request("/task/save", "POST", "engineer", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("Add a note describing the other maintenance issue.", error)
+        self.assertEqual(app.q("SELECT COUNT(*) AS n FROM task")[0]["n"], 0)
+
+        fields["notes"] = "Investigate an unclassified application error"
+        status, _, _ = self.request("/task/save", "POST", "engineer", fields)
+        self.assertEqual(status, 303)
+        task = app.q("SELECT category,notes FROM task")[0]
+        self.assertEqual(
+            (task["category"], task["notes"]),
+            ("Other issue", "Investigate an unclassified application error"),
+        )
+
+    def test_maintenance_assignments_planner_logging_and_csv_export(self):
+        self.add_user("engineer", "IT Engineer")
+        alice_id = self.add_user("alice", "Department User", "IT")
+        bob_id = self.add_user("bob", "IT Engineer")
+        self.add_user("pending-user", "Department User", "IT", status="Pending")
+        app.run("UPDATE settings SET value='IT\nFacilities' WHERE key='departments'")
+        asset_id, _ = app.run(
+            "INSERT INTO assets(asset_tag,name,department,location,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            ("LT-PLAN", "Planner laptop", "IT", "HQ", app.now_text(), app.now_text()),
+        )
+        app.run(
+            "INSERT INTO assets(asset_tag,name,department,location,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            ("LT-PLAN-2", "Second planner laptop", "Facilities", "Warehouse", app.now_text(), app.now_text()),
+        )
+        csrf = self.tokens["engineer"][1]
+        status, _, page = self.request("/tasks", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("Log Maintenance Planner", page)
+        self.assertIn("<label for='category'>Task category", page)
+        self.assertIn("name='assignees[]'", page)
+        self.assertIn("name='departments[]'", page)
+        self.assertIn("name='locations[]'", page)
+        self.assertIn("class='multi-select'", page)
+        self.assertIn("data-placeholder='Assigned users'", page)
+        self.assertIn("data-placeholder='Departments'", page)
+        self.assertIn("data-placeholder='Locations'", page)
+        self.assertIn("Log Maintenance Planner", page)
+        self.assertIn("action='/export'", page)
+        _, _, inventory = self.request("/assets", user="engineer")
+        self.assertIn("Alice (alice) - Active", inventory)
+        self.assertIn("Pending-User (pending-user) - Pending", inventory)
+        self.assertIn("value='Facilities'>Facilities</option>", inventory)
+
+        task_fields = {
+            "csrf": csrf, "asset_id": asset_id, "title": "Quarterly inspection",
+            "category": "Hardware & Spare Parts replacements", "notes": "",
+            "every_days": "30", "next_due": str(app.dt.date.today()), "owner": "Operations",
+            "active": "Yes", "assignees[]": [str(alice_id), str(bob_id)],
+            "departments[]": ["IT", "Facilities"], "locations[]": ["HQ", "Warehouse"],
+        }
+        status, _, result = self.request("/task/save", "POST", "engineer", task_fields)
+        self.assertEqual(status, 303, result)
+        task = app.q("SELECT * FROM task WHERE title='Quarterly inspection'")[0]
+        self.assertEqual(app.stored_list(task["assignees"]), [str(alice_id), str(bob_id)])
+        self.assertEqual(app.stored_list(task["departments"]), ["IT", "Facilities"])
+        self.assertEqual(app.stored_list(task["locations"]), ["HQ", "Warehouse"])
+
+        plan_fields = {
+            "csrf": csrf, "task_id": task["id"],
+            "category": "Network & WiFi",
+            "scheduled_for": str(app.dt.date.today()),
+            "assignees[]": [str(alice_id), str(bob_id)],
+            "departments[]": ["IT", "Facilities"], "locations[]": ["HQ", "Warehouse"],
+            "notes": "Coordinate both sites",
+        }
+        missing_department = dict(plan_fields)
+        missing_department.pop("departments[]")
+        status, _, error = self.request("/maintenance/plan", "POST", "engineer", missing_department)
+        self.assertEqual(status, 400)
+        self.assertIn("Select at least one department", error)
+        self.assertEqual(app.q("SELECT COUNT(*) AS n FROM maintenance_plans")[0]["n"], 0)
+
+        other_without_notes = dict(plan_fields)
+        other_without_notes["category"] = "Other issue"
+        other_without_notes["notes"] = ""
+        status, _, error = self.request("/maintenance/plan", "POST", "engineer", other_without_notes)
+        self.assertEqual(status, 400)
+        self.assertIn("Add a note describing the other maintenance issue", error)
+        self.assertEqual(app.q("SELECT COUNT(*) AS n FROM maintenance_plans")[0]["n"], 0)
+
+        status, _, result = self.request("/maintenance/plan", "POST", "engineer", plan_fields)
+        self.assertEqual(status, 303, result)
+        plan = app.q("SELECT * FROM maintenance_plans")[0]
+        self.assertEqual(plan["status"], "Planned")
+        self.assertEqual(plan["category"], "Network & WiFi")
+        self.assertEqual(app.stored_list(plan["departments"]), ["IT", "Facilities"])
+
+        status, _, plan_page = self.request(f"/tasks?plan={plan['id']}", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("data-eco-autoshow", plan_page)
+        self.assertIn("Log planned maintenance", plan_page)
+        log_fields = {
+            "csrf": csrf, "id": task["id"], "plan_id": plan["id"],
+            "done_on": str(app.dt.date.today()), "done_by": "Operations",
+            "result": "Completed", "notes": "Completed at both sites",
+            "assignees[]": [str(alice_id), str(bob_id)],
+            "departments[]": ["IT", "Facilities"], "locations[]": ["HQ", "Warehouse"],
+        }
+        status, _, result = self.request("/done", "POST", "engineer", log_fields)
+        self.assertEqual(status, 303, result)
+        logged = app.q("SELECT * FROM log WHERE plan_id=?", (plan["id"],))[0]
+        self.assertEqual(app.stored_list(logged["assignees"]), [str(alice_id), str(bob_id)])
+        self.assertEqual(app.stored_list(logged["departments"]), ["IT", "Facilities"])
+        self.assertEqual(app.stored_list(logged["locations"]), ["HQ", "Warehouse"])
+        self.assertEqual(app.q("SELECT status FROM maintenance_plans WHERE id=?", (plan["id"],))[0]["status"], "Completed")
+
+        start = str(app.dt.date.today().replace(day=1))
+        end = str(app.dt.date.today())
+        status, headers, csv_report = self.request(
+            f"/export?type=maintenance&from={start}&to={end}", user="engineer",
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("text/csv", headers["Content-Type"])
+        self.assertIn("Departments", csv_report)
+        self.assertIn("Facilities", csv_report)
+        self.assertIn("Warehouse", csv_report)
 
     def test_registration_is_pending_and_password_is_hashed(self):
         status, _, _ = self.anonymous_post(
@@ -210,6 +517,89 @@ class ITOpsTests(unittest.TestCase):
         status, _, change_password = self.request("/password", user="admin")
         self.assertEqual(status, 200)
         self.assertEqual(change_password.count("class='password-toggle secondary'"), 3)
+
+    def test_inline_css_micro_interactions(self):
+        status, _, page = self.request("/login")
+        self.assertEqual(status, 200)
+        for rule in (
+            "@media (hover: hover)",
+            "box-shadow:0 0 14px rgba(92,214,192,.45)",
+            "transform:translateY(-1px)",
+            "transform:scale(.98)",
+            "transform:translateX(3px)",
+            "rgba(110,203,169,.05)",
+            "0 0 0 2px rgba(110,203,169,.25)",
+            "--select-surface:#1c2623",
+            "--select-border:#2e3d38",
+            "--select-ink:#e6ecea",
+            "--select-accent:#5ec7a2",
+            "translateY(-6px) scale(.98)",
+            "0 10px 24px rgba(0,0,0,.45)",
+            "rgba(94,199,162,.15)",
+            "background:#5ec7a2;color:#0e1714",
+            "@media print{*,*::before,*::after{box-shadow:none!important;transform:none!important;transition:none!important}",
+        ):
+            self.assertIn(rule, page)
+        self.assertIn("<script src='/custom-select.js' defer></script>", page)
+
+    def test_global_popout_layout_and_page_integrations(self):
+        self.add_user("admin", "Admin")
+        for path in (
+            "/", "/assets", "/ewaste", "/tasks", "/requests", "/report",
+            "/admin/users", "/admin/settings", "/admin/backups", "/admin/audit",
+        ):
+            with self.subTest(path=path):
+                status, _, page = self.request(path, user="admin")
+                self.assertEqual(status, 200)
+                self.assertIn("<script src='/eco-popouts.js' defer></script>", page)
+                self.assertIn("id='eco-detail-modal'", page)
+                self.assertIn("id='eco-confirm-modal'", page)
+
+        _, _, assets = self.request("/assets", user="admin")
+        self.assertIn("data-eco-open='asset-editor'", assets)
+        self.assertIn("popovertarget='asset-filters'", assets)
+        _, _, tasks = self.request("/tasks", user="admin")
+        self.assertIn("data-eco-open='task-editor'", tasks)
+        self.assertIn("popovertarget='task-filters'", tasks)
+        _, _, ewaste = self.request("/ewaste", user="admin")
+        self.assertIn("data-eco-open='ewaste-editor'", ewaste)
+        self.assertIn("popovertarget='ewaste-filters'", ewaste)
+        _, _, users = self.request("/admin/users", user="admin")
+        self.assertIn("data-eco-detail", users)
+        self.assertIn("data-eco-confirm-deactivate='true'", users)
+        _, _, settings = self.request("/admin/settings", user="admin")
+        self.assertIn("data-eco-open='settings-editor'", settings)
+        _, headers, script = self.request("/eco-popouts.js", user="admin")
+        self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
+        for behavior in (
+            "showModal()", "data-eco-close", "dialog.addEventListener", "popover-open",
+            "getBoundingClientRect()", "window.innerWidth", "data-eco-summary",
+            "data-eco-confirm-accept", "requestSubmit",
+        ):
+            self.assertIn(behavior, script)
+
+        status, headers, script = self.request("/custom-select.js")
+        self.assertEqual(status, 200)
+        self.assertIn("text/javascript", headers["Content-Type"])
+        for behavior in (
+            "role', 'combobox'",
+            "aria-haspopup', 'listbox'",
+            "aria-expanded",
+            "aria-selected",
+            "ArrowDown",
+            "ArrowUp",
+            "Escape",
+            "pointerdown",
+            "closeOthers(control)",
+        ):
+            self.assertIn(behavior, script)
+
+        self.add_user("engineer", "IT Engineer")
+        status, _, ewaste_page = self.request("/ewaste", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("name='asset_id'", ewaste_page)
+        self.assertIn("name='data_bearing'", ewaste_page)
+        self.assertIn("name='status'", ewaste_page)
 
     def test_public_auth_pages_center_content(self):
         for path in ("/login", "/register"):
@@ -297,6 +687,47 @@ class ITOpsTests(unittest.TestCase):
         self.assertEqual(status, 303)
         self.assertEqual(app.q("SELECT status FROM ewaste WHERE id=?", (ewaste_id,))[0]["status"], "Data wiped")
 
+    def test_csrf_cookies_support_loopback_http_and_remain_secure_elsewhere(self):
+        with patch.dict(os.environ, {"CODESPACE_NAME": "test-codespace"}, clear=False):
+            os.environ.pop("ITOPS_COOKIE_SECURE", None)
+            status, headers, _ = self.request("/login")
+            self.assertEqual(status, 200)
+            self.assertNotIn("Secure", headers["Set-Cookie"])
+
+            status, headers, _ = self.request(
+                "/login", headers={"Host": "goodearth.example"},
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("Secure", headers["Set-Cookie"])
+
+            with patch.dict(os.environ, {"ITOPS_COOKIE_SECURE": "0"}):
+                status, headers, _ = self.request(
+                    "/login", headers={"Host": "goodearth.example"},
+                )
+                self.assertEqual(status, 200)
+                self.assertNotIn("Secure", headers["Set-Cookie"])
+
+    def test_public_csrf_token_remains_valid_across_login_and_register_tabs(self):
+        status, login_headers, login_page = self.request("/login")
+        self.assertEqual(status, 200)
+        cookie = login_headers["Set-Cookie"].split(";", 1)[0]
+        login_token = re.search(r"name='csrf' value='([^']+)'", login_page).group(1)
+
+        status, register_headers, _ = self.request(
+            "/register", headers={"Cookie": cookie},
+        )
+        self.assertEqual(status, 200)
+        register_cookie = register_headers["Set-Cookie"].split(";", 1)[0]
+        self.assertEqual(register_cookie, cookie)
+
+        status, _, response = self.request(
+            "/login", "POST",
+            fields={"csrf": login_token, "username": "not-a-user", "password": "wrong"},
+            headers={"Cookie": cookie},
+        )
+        self.assertEqual(status, 401)
+        self.assertNotIn("Invalid or expired form token", response)
+
     def test_lockout_after_five_failed_logins(self):
         self.add_user("locked-user", "IT Engineer")
         statuses = [
@@ -359,6 +790,7 @@ class ITOpsTests(unittest.TestCase):
             self.assertIsNotNone(waste["asset_id"])
             self.assertIsNotNone(task["asset_id"])
             self.assertEqual(log["notes"], "OK")
+            self.assertEqual((task["category"], task["notes"]), ("", ""))
             self.assertTrue(any(name.startswith("itops-pre-upgrade-") for name in app.list_backups()))
         finally:
             app.DATA, app.DB = old_data, old_db

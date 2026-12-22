@@ -32,12 +32,25 @@ LOCK_SECONDS = 15 * 60
 MAX_REQUEST_BYTES = 6 * 1024 * 1024
 MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024
 MAX_ASSET_FILE_BYTES = 5 * 1024 * 1024
+MAX_ASSET_IMPORT_ROWS = 5000
 PBKDF2_ROUNDS = 310_000
 ROLES = ("Admin", "IT Engineer", "Manager", "Department User")
 EWASTE_STATUSES = ("Collected", "Data wiped", "Sent to recycler", "Disposed")
-ASSET_STATUSES = ("In service", "In repair", "Retired", "Disposed")
+ASSET_STATUSES = ("In service", "In repair", "Retired", "Disposed", "Recycled")
+ASSET_IMPORT_STATUS_ALIASES = {"checked": "In service"}
+TASK_CATEGORIES = (
+    "Software (OS) & Application upgrade",
+    "Network & WiFi",
+    "Hardware & Spare Parts replacements",
+    "Other issue",
+)
 CERTIFICATE_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg"}
 ASSET_FILE_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".doc", ".docx", ".xls", ".xlsx", ".txt", ".csv"}
+ASSET_IMPORT_COLUMNS = (
+    "asset_tag", "name", "category", "serial", "department", "location", "status", "assigned_to",
+    "manufacturer", "model", "operating_system", "processor", "memory", "storage", "condition", "cost",
+    "purchase_date",
+)
 
 
 def now_text():
@@ -170,6 +183,14 @@ def setup():
             "id INTEGER PRIMARY KEY, task_id INTEGER, done_on TEXT, done_by TEXT,result TEXT,notes TEXT)"
         )
         con.execute(
+            "CREATE TABLE IF NOT EXISTS maintenance_plans("
+            "id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, category TEXT NOT NULL DEFAULT '',"
+            "scheduled_for TEXT NOT NULL,"
+            "assignees TEXT NOT NULL DEFAULT '[]', departments TEXT NOT NULL DEFAULT '[]',"
+            "locations TEXT NOT NULL DEFAULT '[]', notes TEXT NOT NULL DEFAULT '',"
+            "status TEXT NOT NULL DEFAULT 'Planned', created_by INTEGER, created_at TEXT NOT NULL)"
+        )
+        con.execute(
             "CREATE TABLE IF NOT EXISTS users("
             "id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL,"
             "full_name TEXT NOT NULL, department TEXT NOT NULL DEFAULT '', role TEXT NOT NULL,"
@@ -222,10 +243,26 @@ def setup():
         ensure_column(con, "ewaste", "created_by", "INTEGER")
         ensure_column(con, "assets", "attachment_file", "TEXT NOT NULL DEFAULT ''")
         ensure_column(con, "assets", "attachment_name", "TEXT NOT NULL DEFAULT ''")
+        for column in (
+            "manufacturer", "model", "operating_system", "processor", "memory", "storage",
+            "condition", "cost", "purchase_date",
+        ):
+            ensure_column(con, "assets", column, "TEXT NOT NULL DEFAULT ''")
         ensure_column(con, "task", "asset_id", "INTEGER")
+        ensure_column(con, "task", "category", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(con, "task", "notes", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(con, "task", "assignees", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(con, "task", "departments", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(con, "task", "locations", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column(con, "log", "created_by", "INTEGER")
+        ensure_column(con, "log", "assignees", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(con, "log", "departments", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(con, "log", "locations", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(con, "log", "plan_id", "INTEGER")
+        ensure_column(con, "maintenance_plans", "category", "TEXT NOT NULL DEFAULT ''")
         con.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_maintenance_plans_due ON maintenance_plans(status,scheduled_for)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_fault_department ON fault_requests(department)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_pickup_department ON pickup_requests(department)")
         con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('organization','GoodEarth EcoTechOps')")
@@ -342,7 +379,7 @@ def field(name, label, kind="text", value="", required=False, choices=(), extra=
             option_value, label_text = choice if isinstance(choice, tuple) else (choice, choice)
             selected = " selected" if str(option_value) == str(value) else ""
             options += f"<option value='{e(option_value)}'{selected}>{e(label_text)}</option>"
-        control = f"<select id='{e(name)}' name='{e(name)}'{req}>{options}</select>"
+        control = f"<select id='{e(name)}' name='{e(name)}'{req}{extra}>{options}</select>"
     elif kind == "textarea":
         control = f"<textarea id='{e(name)}' name='{e(name)}'{req}>{val}</textarea>"
     elif kind == "password":
@@ -360,12 +397,72 @@ def field(name, label, kind="text", value="", required=False, choices=(), extra=
     return f"<label for='{e(name)}'>{e(label)}{control}</label>"
 
 
+def checkbox_group(name, label, choices, selected=()):
+    selected_values = {str(value) for value in selected}
+    boxes = []
+    for value, label_text in choices:
+        checked = " checked" if str(value) in selected_values else ""
+        boxes.append(
+            f"<label><input type='checkbox' name='{e(name)}[]' "
+            f"value='{e(value)}'{checked}>{e(label_text)}</label>"
+        )
+    content = "".join(boxes) or "<span class='muted'>No options available.</span>"
+    selection_label = (
+        f"{len(selected_values)} selected" if selected_values else "Choose..."
+    )
+    return (
+        f"<details class='multi-select'><summary data-multi-select-summary "
+        f"data-placeholder='{e(label)}'>{e(label)}: {selection_label}</summary>"
+        f"<fieldset class='multi-select-options'><legend>{e(label)}</legend>"
+        f"{content}</fieldset></details>"
+    )
+
+
+def stored_list(value):
+    try:
+        decoded = json.loads(value or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return []
+    return [str(item) for item in decoded if isinstance(item, (str, int))]
+
+
 def table(headers, rows):
     if not rows:
         return "<p class='empty'>No records found.</p>"
     head = "".join(f"<th>{e(item)}</th>" for item in headers)
-    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    body = "".join(
+        "<tr class='eco-detail-row' data-eco-detail tabindex='0' aria-haspopup='dialog'>"
+        + "".join(f"<td>{cell}</td>" for cell in row)
+        + "</tr>"
+        for row in rows
+    )
     return f"<div class='table-wrap'><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>"
+
+
+def eco_drawer(dialog_id, title, content, auto_open=False):
+    auto = " data-eco-autoshow" if auto_open else ""
+    return (
+        f"<dialog class='eco-drawer' id='{e(dialog_id)}' aria-labelledby='{e(dialog_id)}-title'{auto}>"
+        f"<div class='eco-drawer-header'><h2 id='{e(dialog_id)}-title'>{e(title)}</h2>"
+        "<button type='button' class='secondary' data-eco-close aria-label='Close panel'>Close</button></div>"
+        f"<div class='eco-drawer-content'>{content}</div></dialog>"
+    )
+
+
+def eco_popover(popover_id, label, content):
+    return (
+        f"<button type='button' class='secondary eco-popover-trigger' popovertarget='{e(popover_id)}' "
+        f"aria-controls='{e(popover_id)}'>{e(label)} ▾</button>"
+        f"<div id='{e(popover_id)}' popover class='eco-popover'>{content}</div>"
+    )
+
+
+def eco_kpi(value, label, detail):
+    return (
+        f"<div class='card eco-kpi' tabindex='0' role='button' aria-haspopup='dialog' "
+        f"data-eco-title='{e(label)}' data-eco-summary='{e(detail)}'>"
+        f"<strong>{e(value)}</strong><span>{e(label)}</span></div>"
+    )
 
 
 def csrf_input(user):
@@ -387,17 +484,90 @@ def status_badge(status):
 
 
 CSS = """
-:root{color-scheme:light dark;--bg:#f4f7f6;--panel:#fff;--ink:#172a27;--muted:#60716d;--line:#d8e2df;--brand:#087766;--danger:#a92d2d;--warn:#946200;--shadow:0 6px 24px #1232}
-@media(prefers-color-scheme:dark){:root{--bg:#101b19;--panel:#192724;--ink:#e6efec;--muted:#a5b7b2;--line:#344640;--brand:#60c8b3;--danger:#ff8c82;--warn:#ffd174;--shadow:0 6px 24px #0005}}
+:root{color-scheme:light dark;--bg:#f4f7f6;--panel:#fff;--ink:#172a27;--muted:#60716d;--line:#d8e2df;--brand:#087766;--danger:#a92d2d;--warn:#946200;--shadow:0 6px 24px #1232;--select-surface:#1c2623;--select-border:#2e3d38;--select-ink:#e6ecea;--select-accent:#5ec7a2;--select-hover:#212d29}
+@media(prefers-color-scheme:dark){:root{--bg:#101b19;--panel:#192724;--ink:#e6efec;--muted:#a5b7b2;--line:#344640;--brand:#60c8b3;--danger:#ff8c82;--warn:#ffd174;--shadow:0 6px 24px #0005;--select-surface:#1c2623;--select-border:#2e3d38;--select-ink:#e6ecea;--select-accent:#5ec7a2;--select-hover:#212d29}}
+@media(prefers-color-scheme:light){:root{--select-surface:#fff;--select-border:#d8e2df;--select-ink:#172a27;--select-accent:#087766;--select-hover:#f4f7f6}}
+:root{--eco-surface:#161d1c;--eco-input:#1f2927;--eco-border:#2e3b38;--eco-ink:#e6ecea;--eco-accent:#5cd6c0}
 html[data-theme=light]{color-scheme:light;--bg:#f4f7f6;--panel:#fff;--ink:#172a27;--muted:#60716d;--line:#d8e2df;--brand:#087766;--danger:#a92d2d;--warn:#946200}
-html[data-theme=dark]{color-scheme:dark;--bg:#101b19;--panel:#192724;--ink:#e6efec;--muted:#a5b7b2;--line:#344640;--brand:#60c8b3;--danger:#ff8c82;--warn:#ffd174}
+html[data-theme=dark]{color-scheme:dark;--bg:#101b19;--panel:#192724;--ink:#e6efec;--muted:#a5b7b2;--line:#344640;--brand:#60c8b3;--danger:#ff8c82;--warn:#ffd174;--select-surface:#1c2623;--select-border:#2e3d38;--select-ink:#e6ecea;--select-accent:#5ec7a2;--select-hover:#212d29}
+html[data-theme=light]{--select-surface:#fff;--select-border:#d8e2df;--select-ink:#172a27;--select-accent:#087766;--select-hover:#f4f7f6;--eco-surface:#fff;--eco-input:#fff;--eco-border:#d8e2df;--eco-ink:#172a27;--eco-accent:#087766}
+html[data-theme=dark]{--eco-surface:#161d1c;--eco-input:#1f2927;--eco-border:#2e3b38;--eco-ink:#e6ecea;--eco-accent:#5cd6c0}
+@media(prefers-color-scheme:light){:root{--eco-surface:#fff;--eco-input:#fff;--eco-border:#d8e2df;--eco-ink:#172a27;--eco-accent:#087766}}
+@media(prefers-color-scheme:dark){:root{--eco-surface:#161d1c;--eco-input:#1f2927;--eco-border:#2e3b38;--eco-ink:#e6ecea;--eco-accent:#5cd6c0}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
 a{color:var(--brand)}button,.button{border:0;border-radius:7px;background:var(--brand);color:#fff;padding:10px 15px;font:inherit;font-weight:650;text-decoration:none;cursor:pointer}
+button,.button,.nav a,input,select,textarea,tbody tr{transition:background-color .18s ease,color .18s ease,border-color .18s ease,box-shadow .18s ease,transform .18s ease,filter .18s ease}
 button.secondary,.button.secondary{background:var(--panel);color:var(--ink);border:1px solid var(--line)}button.danger{background:var(--danger);color:#fff}
 input,select,textarea{display:block;width:100%;margin-top:5px;border:1px solid var(--line);border-radius:7px;padding:10px;background:var(--panel);color:var(--ink);font:inherit}
+input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;border-color:#6ecba9;box-shadow:0 0 0 2px rgba(110,203,169,.25)}
+.custom-select{position:relative;width:100%;margin-top:5px}
+.custom-select-field{min-width:0}
+.filters>.custom-select-field{min-width:160px;flex:1}
+.custom-select.is-open{z-index:1001}
+.custom-select-source{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0,0,0,0)!important;white-space:nowrap!important;border:0!important;opacity:0!important;pointer-events:none!important}
+.custom-select-trigger{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:42px;padding:9px 12px;border:1px solid var(--select-border);border-radius:7px;background:var(--select-surface);color:var(--select-ink);text-align:left;font-weight:500}
+.custom-select-trigger:focus-visible{outline:none;border-color:var(--select-accent);box-shadow:0 0 0 2px rgba(94,199,162,.25)}
+.custom-select-chevron{width:9px;height:9px;flex:none;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg) translateY(-2px);transition:transform .18s ease}
+.custom-select.is-open .custom-select-chevron{transform:rotate(225deg) translate(-2px,-1px)}
+.custom-select-menu{position:absolute;z-index:1000;top:calc(100% + 6px);left:0;right:0;max-height:250px;overflow:auto;padding:5px;border:1px solid var(--select-border);border-radius:8px;background:var(--select-surface);color:var(--select-ink);box-shadow:0 10px 24px rgba(0,0,0,.45);opacity:0;transform:translateY(-6px) scale(.98);transform-origin:top center;transition:opacity 160ms ease,transform 160ms ease}
+.custom-select-menu[hidden]{display:none}
+.custom-select.is-open .custom-select-menu{opacity:1;transform:translateY(0) scale(1)}
+.custom-select-option{padding:9px 11px;border-radius:5px;cursor:pointer;transition:background-color .18s ease,color .18s ease,padding-left .18s ease}
+.custom-select-option[aria-selected=true]{background:#5ec7a2;color:#0e1714;font-weight:700}
+.custom-select-option.is-active:not([aria-selected=true]){background:rgba(94,199,162,.15);color:#5ec7a2;padding-left:15px}
+.custom-select-option[aria-disabled=true]{opacity:.5;cursor:not-allowed}
+dialog.eco-drawer,dialog.eco-modal{padding:0;border:1px solid rgba(92,214,192,.45);border-radius:14px;background:var(--eco-surface);color:var(--eco-ink);box-shadow:0 0 24px rgba(92,214,192,.16),0 16px 40px rgba(0,0,0,.65);max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}
+dialog.eco-drawer{position:fixed;inset:0 0 0 auto;margin:0;width:min(620px,100vw);height:100dvh;max-height:100dvh;border-radius:16px 0 0 16px;transform:translateX(100%);transition:transform 220ms ease}
+dialog.eco-drawer[open]{transform:translateX(0)}
+dialog.eco-modal{width:min(560px,calc(100vw - 24px));margin:auto;opacity:0;transform:translateY(10px) scale(.97);transition:opacity 180ms ease,transform 180ms ease}
+dialog.eco-modal[open]{opacity:1;transform:translateY(0) scale(1)}
+@starting-style{dialog.eco-drawer[open]{transform:translateX(100%)}dialog.eco-modal[open]{opacity:0;transform:translateY(10px) scale(.97)}}
+dialog.eco-drawer[open].is-closing{transform:translateX(100%)}
+dialog.eco-modal[open].is-closing{opacity:0;transform:translateY(10px) scale(.97)}
+dialog.eco-drawer::backdrop,dialog.eco-modal::backdrop{background:rgba(3,10,8,.62);backdrop-filter:blur(5px);transition:background .18s ease,backdrop-filter .18s ease}
+.eco-drawer-header,.eco-modal-header{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:20px 24px;border-bottom:1px solid var(--eco-border)}
+.eco-drawer-header h2,.eco-modal-header h2{margin:0}
+.eco-drawer-content,.eco-modal-content{padding:22px 24px;overflow:auto;max-height:calc(100dvh - 90px)}
+.eco-drawer-content form{display:grid;gap:16px}
+.eco-drawer-content input,.eco-drawer-content select,.eco-drawer-content textarea,.eco-popover input,.eco-popover select{background:var(--eco-input);border-color:var(--eco-border);color:var(--eco-ink)}
+.eco-modal-content dl{display:grid;grid-template-columns:minmax(110px,auto) 1fr;gap:10px 16px;margin:0}
+.eco-modal-content dt{color:var(--muted);font-weight:700}
+.eco-modal-content dd{margin:0;overflow-wrap:anywhere}
+[popover].eco-popover{position:fixed;inset:auto;margin:0;width:min(360px,calc(100vw - 24px));max-height:min(70vh,520px);overflow:auto;padding:16px;border:1px solid rgba(92,214,192,.45);border-radius:12px;background:var(--eco-surface);color:var(--eco-ink);box-shadow:0 0 24px rgba(92,214,192,.16),0 16px 40px rgba(0,0,0,.65)}
+[popover].eco-popover:popover-open{animation:eco-pop-in 160ms ease both}
+@keyframes eco-pop-in{from{opacity:0;transform:translateY(-6px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}
+.eco-popover .filters,.eco-popover form{display:grid;align-items:stretch;gap:10px}
+.eco-popover .filters label{min-width:0}
+.eco-page-actions{display:flex;justify-content:flex-end;align-items:center;gap:10px;margin:0 0 18px}
+.eco-drawer-trigger,.eco-popover-trigger{box-shadow:0 0 0 1px rgba(92,214,192,.2)}
+.eco-detail-row{cursor:pointer;outline:none}
+.eco-detail-row:focus-visible{outline:2px solid #5cd6c0;outline-offset:-2px;box-shadow:inset 3px 0 0 #5cd6c0,0 0 0 4px rgba(92,214,192,.25)}
+.eco-kpi{cursor:pointer;transition:box-shadow .18s ease,transform .18s ease}
+.eco-kpi:focus-visible{outline:2px solid #5cd6c0;box-shadow:0 0 0 4px rgba(92,214,192,.25)}
+.eco-popover-trigger:focus-visible,.eco-drawer-trigger:focus-visible,.eco-modal button:focus-visible,.eco-drawer button:focus-visible,.eco-popover a:focus-visible{outline:2px solid #5cd6c0;outline-offset:2px;box-shadow:0 0 0 4px rgba(92,214,192,.25)}
+.eco-row-actions-trigger{padding:6px 10px;line-height:1}
+.eco-confirm-actions{display:flex;justify-content:flex-end;gap:10px;padding:0 24px 20px}
+.multi-select{position:relative;min-width:0}
+.multi-select summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:42px;padding:9px 12px;border:1px solid var(--eco-border);border-radius:7px;background:var(--eco-input);color:var(--eco-ink);cursor:pointer;list-style:none}
+.multi-select summary::-webkit-details-marker{display:none}
+.multi-select summary::after{content:"";width:8px;height:8px;flex:none;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg) translateY(-2px);transition:transform .18s ease}
+.multi-select[open] summary{border-color:var(--eco-accent);border-radius:7px 7px 0 0}
+.multi-select[open] summary::after{transform:rotate(225deg) translate(-2px,-1px)}
+.multi-select summary:focus-visible{outline:2px solid var(--eco-accent);outline-offset:2px;box-shadow:0 0 0 4px rgba(92,214,192,.2)}
+.multi-select-options{position:absolute;z-index:1100;top:100%;left:0;right:0;max-height:260px;overflow:auto;margin:0;padding:10px;border:1px solid var(--eco-border);border-top:0;border-radius:0 0 8px 8px;background:var(--eco-surface);color:var(--eco-ink);box-shadow:0 10px 24px rgba(0,0,0,.35)}
+.multi-select-options legend{padding:0 4px;font-weight:700}
+.multi-select-options label{display:flex;align-items:flex-start;gap:8px;padding:5px 3px;font-weight:500}
+.multi-select-options input[type=checkbox]{display:inline-block;flex:none;width:auto;margin:4px 0 0;accent-color:var(--eco-accent)}
+.eco-drawer-content .multi-select-options{position:static;max-height:180px;border-top:1px solid var(--eco-border);border-radius:0 0 8px 8px}
+@media (hover:hover){.multi-select summary:hover{border-color:var(--eco-accent);background:var(--select-hover)}.multi-select-options label:hover{background:rgba(92,214,192,.08)}}
+@media print{.multi-select{display:none!important}}
+.manual-asset-details{grid-column:1/-1;padding:12px;border:1px solid var(--eco-border);border-radius:8px}
+.manual-asset-details>summary{font-weight:700;cursor:pointer}
+.manual-asset-details[open]>summary{margin-bottom:10px;color:var(--eco-accent)}
 textarea{min-height:100px;resize:vertical}label{display:block;font-weight:600}.layout{min-height:100vh;display:grid;grid-template-columns:235px 1fr}
 aside{background:var(--panel);border-right:1px solid var(--line);padding:22px 16px;display:flex;flex-direction:column;gap:12px}
-.brand{font-size:20px;font-weight:800;margin:0 8px 10px}.nav a{display:block;padding:9px 11px;margin:2px 0;border-radius:7px;text-decoration:none;color:var(--ink)}.nav a:hover,.nav a:focus{background:var(--bg)}
+.brand{font-size:20px;font-weight:800;margin:0 8px 10px}.nav a{display:block;padding:9px 11px;margin:2px 0;border-radius:7px;text-decoration:none;color:var(--ink)}
+.nav a:focus-visible,.sidebar-bottom form[action='/logout'] button:focus-visible{background-color:rgba(255,255,255,.06);color:#fff;transform:translateX(3px)}
 .identity{border-top:1px solid var(--line);padding:14px 8px 0;color:var(--muted);font-size:13px;margin-top:auto}.main{max-width:1450px;width:100%;padding:28px 32px;margin:0 auto}
 h1{font-size:30px;margin:0 0 18px}h2{font-size:20px;margin-top:28px}.muted{color:var(--muted)}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:18px 0}
 .card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:17px;box-shadow:var(--shadow)}.card strong{display:block;font-size:30px}.card span{color:var(--muted)}
@@ -418,9 +588,28 @@ h1{font-size:30px;margin:0 0 18px}h2{font-size:20px;margin-top:28px}.muted{color
 .password-toggle svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .password-toggle .password-slash[hidden]{display:none}
 .sidebar-bottom{display:flex;gap:8px;flex-wrap:wrap}.sidebar-bottom form{margin:0}.sidebar-bottom button{padding:6px 9px;font-size:13px}
+html[data-theme=light] .sidebar-bottom form[action='/theme'] button[value='light'],
+html[data-theme=dark] .sidebar-bottom form[action='/theme'] button[value='dark'],
+html[data-theme=system] .sidebar-bottom form[action='/theme'] button[value='system']{background:var(--brand);color:var(--panel);border-color:var(--brand);font-weight:750}
+@media (hover: hover){
+button:not(.secondary):not(.danger):not(.custom-select-trigger):hover,.button:not(.secondary):not(.danger):hover{filter:brightness(1.06);box-shadow:0 0 14px rgba(92,214,192,.45);transform:translateY(-1px)}
+.nav a:hover,.sidebar-bottom form[action='/logout'] button:hover{background-color:rgba(255,255,255,.06);color:#fff;transform:translateX(3px)}
+.sidebar-bottom form[action='/theme'] button:hover{background-color:var(--bg);border-color:var(--brand)}
+input:hover,select:hover,textarea:hover{border-color:rgba(110,203,169,.7)}
+tbody tr:hover{background-color:rgba(110,203,169,.05)}
+.custom-select-trigger:hover{border-color:var(--select-accent);background:var(--select-hover)}
+.custom-select-option:not([aria-disabled=true]):not([aria-selected=true]):hover{background:rgba(94,199,162,.15);color:#5ec7a2;padding-left:15px}
+.eco-detail-row:hover{background:rgba(92,214,192,.055);box-shadow:inset 3px 0 0 #5cd6c0}
+}
+button:not(.secondary):not(.danger):not(.custom-select-trigger):active,.button:not(.secondary):not(.danger):active,
+.sidebar-bottom form[action='/theme'] button:active,.sidebar-bottom form[action='/logout'] button:active{transform:scale(.98)}
+html[data-theme=light] .sidebar-bottom form[action='/theme'] button[value='light']:hover,
+html[data-theme=dark] .sidebar-bottom form[action='/theme'] button[value='dark']:hover,
+html[data-theme=system] .sidebar-bottom form[action='/theme'] button[value='system']:hover{background:var(--brand);color:var(--panel)}
+.nav a:active,.sidebar-bottom form[action='/logout'] button:active{transform:scale(.98)}
 code,pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:3px 6px;border-radius:5px}
 @media(max-width:760px){.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);padding:12px;gap:6px}.nav{display:flex;gap:4px;overflow:auto}.nav a{white-space:nowrap}.identity{margin-top:4px;padding-top:8px}.main{padding:20px 14px}h1{font-size:25px}}
-@media print{aside,.actions,form,.no-print{display:none!important}.layout{display:block}.main{max-width:none;padding:0}.card,.panel{box-shadow:none}.table-wrap{overflow:visible}table{min-width:0;font-size:11px}body{background:white;color:black}}
+@media print{*,*::before,*::after{box-shadow:none!important;transform:none!important;transition:none!important}.custom-select-menu,.custom-select-trigger,dialog,.eco-popover,.eco-popover-trigger,.eco-drawer-trigger,.eco-modal-trigger,.eco-page-actions,dialog::backdrop{display:none!important}.custom-select-source{position:static!important;width:auto!important;height:auto!important;margin:0!important;overflow:visible!important;clip:auto!important;opacity:1!important;pointer-events:auto!important;border:1px solid #888!important}aside,.actions,form,.no-print{display:none!important}.layout{display:block}.main{max-width:none;padding:0}.card,.panel{box-shadow:none}.table-wrap{overflow:visible}table{min-width:0;font-size:11px}body{background:white;color:black}}
 """
 
 PASSWORD_TOGGLE_JS = """
@@ -439,6 +628,437 @@ document.querySelectorAll('.password-toggle').forEach((button) => {
     slash.hidden = show;
   });
 });
+"""
+
+CUSTOM_SELECT_JS = """
+(() => {
+  const enhanced = [];
+  let nextId = 0;
+
+  function closeDropdown(control) {
+    if (!control.isOpen) return;
+    control.isOpen = false;
+    control.wrapper.classList.remove('is-open');
+    control.trigger.setAttribute('aria-expanded', 'false');
+    control.trigger.removeAttribute('aria-activedescendant');
+    window.clearTimeout(control.closeTimer);
+    control.closeTimer = window.setTimeout(() => {
+      if (!control.isOpen) control.menu.hidden = true;
+    }, 170);
+  }
+
+  function closeOthers(current) {
+    enhanced.forEach((control) => {
+      if (control !== current) closeDropdown(control);
+    });
+  }
+
+  function setActive(control, index) {
+    const enabled = control.options
+      .map((option, optionIndex) => option.disabled ? -1 : optionIndex)
+      .filter((optionIndex) => optionIndex >= 0);
+    if (!enabled.length) return;
+    let active = index;
+    if (!enabled.includes(active)) active = enabled[0];
+    control.activeIndex = active;
+    control.items.forEach((item, itemIndex) => item.classList.toggle('is-active', itemIndex === active));
+    const activeItem = control.items[active];
+    control.trigger.setAttribute('aria-activedescendant', activeItem.id);
+    activeItem.scrollIntoView({block: 'nearest'});
+  }
+
+  function openDropdown(control) {
+    closeOthers(control);
+    if (control.isOpen) return;
+    control.isOpen = true;
+    window.clearTimeout(control.closeTimer);
+    control.menu.hidden = false;
+    control.trigger.setAttribute('aria-expanded', 'true');
+    window.requestAnimationFrame(() => {
+      if (control.isOpen) control.wrapper.classList.add('is-open');
+    });
+    const selectedIndex = control.options.findIndex((option) => option.value === control.select.value);
+    setActive(control, selectedIndex);
+  }
+
+  function syncSelection(control) {
+    const selected = control.options[control.select.selectedIndex];
+    control.trigger.firstChild.textContent = selected ? selected.textContent : '';
+    control.items.forEach((item, index) => {
+      item.setAttribute('aria-selected', String(index === control.select.selectedIndex));
+    });
+  }
+
+  function choose(control, index) {
+    const option = control.options[index];
+    if (!option || option.disabled) return;
+    control.select.selectedIndex = index;
+    syncSelection(control);
+    control.select.dispatchEvent(new Event('input', {bubbles: true}));
+    control.select.dispatchEvent(new Event('change', {bubbles: true}));
+    closeDropdown(control);
+    control.trigger.focus();
+  }
+
+  document.querySelectorAll('select').forEach((select) => {
+    const label = select.closest('label');
+    const labelText = label
+      ? Array.from(label.childNodes)
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.textContent.trim())
+        .filter(Boolean)
+        .join(' ')
+      : (select.getAttribute('aria-label') || select.name || 'Choose an option');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'custom-select';
+    const trigger = document.createElement('button');
+    const menu = document.createElement('div');
+    const listId = `custom-select-list-${++nextId}`;
+    trigger.type = 'button';
+    trigger.className = 'custom-select-trigger';
+    trigger.setAttribute('role', 'combobox');
+    trigger.setAttribute('aria-label', labelText);
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', listId);
+    if (select.required) trigger.setAttribute('aria-required', 'true');
+    if (select.disabled) {
+      trigger.disabled = true;
+      trigger.setAttribute('aria-disabled', 'true');
+    }
+    menu.id = listId;
+    menu.className = 'custom-select-menu';
+    menu.setAttribute('role', 'listbox');
+    menu.hidden = true;
+
+    const text = document.createElement('span');
+    const chevron = document.createElement('span');
+    chevron.className = 'custom-select-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    trigger.append(text, chevron);
+
+    const control = {
+      select,
+      wrapper,
+      trigger,
+      menu,
+      options: Array.from(select.options),
+      items: [],
+      activeIndex: -1,
+      isOpen: false,
+      closeTimer: 0,
+    };
+    control.options.forEach((option, index) => {
+      const item = document.createElement('div');
+      item.id = `${listId}-option-${index}`;
+      item.className = 'custom-select-option';
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', 'false');
+      if (option.disabled) item.setAttribute('aria-disabled', 'true');
+      item.textContent = option.textContent;
+      item.addEventListener('mouseenter', () => {
+        if (!option.disabled) setActive(control, index);
+      });
+      item.addEventListener('click', () => choose(control, index));
+      control.items.push(item);
+      menu.append(item);
+    });
+
+    if (label) {
+      const fieldWrapper = document.createElement('div');
+      fieldWrapper.className = 'custom-select-field';
+      label.parentNode.insertBefore(fieldWrapper, label);
+      fieldWrapper.append(label, wrapper);
+    } else {
+      select.parentNode.insertBefore(wrapper, select);
+    }
+    wrapper.append(select, trigger, menu);
+    select.classList.add('custom-select-source');
+    select.setAttribute('aria-hidden', 'true');
+    select.tabIndex = -1;
+    select.addEventListener('change', () => syncSelection(control));
+    select.addEventListener('invalid', () => trigger.focus());
+    trigger.addEventListener('click', () => {
+      if (select.disabled) return;
+      if (control.isOpen) closeDropdown(control);
+      else openDropdown(control);
+    });
+    trigger.addEventListener('keydown', (event) => {
+      if (select.disabled) return;
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (!control.isOpen) openDropdown(control);
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        const start = control.activeIndex >= 0
+          ? control.activeIndex
+          : (event.key === 'ArrowDown' ? -1 : control.options.length);
+        let next = start;
+        for (let count = 0; count < control.options.length; count += 1) {
+          next = (next + step + control.options.length) % control.options.length;
+          if (!control.options[next].disabled) break;
+        }
+        setActive(control, next);
+      } else if (event.key === 'Home' || event.key === 'End') {
+        event.preventDefault();
+        if (!control.isOpen) openDropdown(control);
+        const enabled = control.options
+          .map((option, index) => option.disabled ? -1 : index)
+          .filter((index) => index >= 0);
+        if (enabled.length) setActive(control, event.key === 'Home' ? enabled[0] : enabled[enabled.length - 1]);
+      } else if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        if (control.isOpen) choose(control, control.activeIndex);
+        else openDropdown(control);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        closeDropdown(control);
+      } else if (event.key === 'Tab') {
+        closeDropdown(control);
+      }
+    });
+    syncSelection(control);
+    enhanced.push(control);
+  });
+
+  document.addEventListener('pointerdown', (event) => {
+    enhanced.forEach((control) => {
+      if (control.isOpen && !control.wrapper.contains(event.target)) closeDropdown(control);
+    });
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') enhanced.forEach(closeDropdown);
+  });
+})();
+"""
+
+
+ECO_POPOUT_JS = """
+(() => {
+  const detailDialog = document.getElementById('eco-detail-modal');
+  const confirmDialog = document.getElementById('eco-confirm-modal');
+  const pendingForms = new WeakSet();
+  const closeTimers = new WeakMap();
+  let pendingConfirmation = null;
+  let lastFocus = null;
+
+  function showDialog(dialog) {
+    if (!dialog || dialog.open) return;
+    lastFocus = document.activeElement;
+    dialog.showModal();
+  }
+
+  function closeDialog(dialog) {
+    if (!dialog || !dialog.open || dialog.classList.contains('is-closing')) return;
+    dialog.classList.add('is-closing');
+    const timer = window.setTimeout(() => {
+      if (dialog.open) dialog.close();
+      dialog.classList.remove('is-closing');
+      closeTimers.delete(dialog);
+    }, 190);
+    closeTimers.set(dialog, timer);
+  }
+
+  document.querySelectorAll('dialog.eco-drawer, dialog.eco-modal').forEach((dialog) => {
+    dialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      closeDialog(dialog);
+    });
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) closeDialog(dialog);
+    });
+    dialog.addEventListener('close', () => {
+      window.clearTimeout(closeTimers.get(dialog));
+      dialog.classList.remove('is-closing');
+      if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
+    });
+  });
+
+  document.querySelectorAll('[data-eco-autoshow]').forEach(showDialog);
+
+  document.addEventListener('click', (event) => {
+    if (event.target.closest('[data-eco-print]')) {
+      window.print();
+      return;
+    }
+
+    const openButton = event.target.closest('[data-eco-open]');
+    if (openButton) {
+      const dialog = document.getElementById(openButton.dataset.ecoOpen);
+      if (dialog instanceof HTMLDialogElement) {
+        lastFocus = openButton;
+        dialog.showModal();
+      }
+      return;
+    }
+
+    const closeButton = event.target.closest('[data-eco-close]');
+    if (closeButton) {
+      closeDialog(closeButton.closest('dialog'));
+      return;
+    }
+
+    const row = event.target.closest('tr[data-eco-detail]');
+    if (row && !event.target.closest('a,button,input,select,textarea,form,[role=combobox]')) {
+      const headers = Array.from(row.closest('table').querySelectorAll('thead th'));
+      const cells = Array.from(row.children).filter((cell) => cell.tagName === 'TD');
+      const heading = cells[0]?.innerText.trim() || 'Record details';
+      const entries = cells.map((cell, index) => [
+        headers[index]?.innerText.trim() || `Field ${index + 1}`,
+        cell.innerText.trim(),
+      ]).filter((entry) => entry[1]);
+      showDetails(heading, entries);
+      return;
+    }
+
+    const summary = event.target.closest('[data-eco-summary]');
+    if (summary) {
+      showDetails(summary.dataset.ecoTitle || 'Summary', [['Details', summary.dataset.ecoSummary]]);
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if ((event.key === 'Enter' || event.key === ' ') &&
+        event.target.matches('tr[data-eco-detail], [data-eco-summary]')) {
+      event.preventDefault();
+      event.target.click();
+    }
+  });
+
+  function showDetails(title, entries) {
+    if (!detailDialog) return;
+    detailDialog.querySelector('#eco-detail-title').textContent = title;
+    const list = detailDialog.querySelector('#eco-detail-list');
+    list.replaceChildren();
+    entries.forEach(([label, value]) => {
+      const term = document.createElement('dt');
+      const description = document.createElement('dd');
+      term.textContent = label;
+      description.textContent = value;
+      list.append(term, description);
+    });
+    showDialog(detailDialog);
+  }
+
+  let actionMenuNumber = 0;
+  document.querySelectorAll('tr[data-eco-detail]').forEach((row) => {
+    const actions = Array.from(row.querySelectorAll('td form, td a'))
+      .filter((element) => element.tagName === 'FORM' || !element.closest('form'));
+    if (!actions.length) return;
+    const cell = row.querySelector('td:last-child');
+    if (!cell) return;
+    const id = `eco-row-actions-${++actionMenuNumber}`;
+    const trigger = document.createElement('button');
+    const panel = document.createElement('div');
+    trigger.type = 'button';
+    trigger.className = 'secondary eco-popover-trigger eco-row-actions-trigger';
+    trigger.textContent = 'Actions ▾';
+    trigger.setAttribute('aria-label', 'Open row actions');
+    trigger.setAttribute('aria-controls', id);
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('popovertarget', id);
+    panel.id = id;
+    panel.setAttribute('popover', '');
+    panel.className = 'eco-popover';
+    actions.forEach((action) => panel.append(action));
+    cell.append(trigger, panel);
+  });
+
+  function positionPopover(panel, trigger) {
+    if (!panel.matches(':popover-open') || !trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const width = panel.offsetWidth;
+    const height = panel.offsetHeight;
+    const edge = 12;
+    let left = Math.min(Math.max(edge, rect.left), window.innerWidth - width - edge);
+    let top = rect.bottom + 8;
+    if (top + height > window.innerHeight - edge) top = Math.max(edge, rect.top - height - 8);
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+  }
+
+  document.querySelectorAll('[popover].eco-popover').forEach((panel) => {
+    const trigger = Array.from(document.querySelectorAll('[popovertarget]'))
+      .find((button) => button.getAttribute('popovertarget') === panel.id);
+    panel.addEventListener('toggle', (event) => {
+      if (trigger) trigger.setAttribute('aria-expanded', String(event.newState === 'open'));
+      if (event.newState === 'open') window.requestAnimationFrame(() => positionPopover(panel, trigger));
+    });
+    window.addEventListener('resize', () => positionPopover(panel, trigger));
+    window.addEventListener('scroll', () => positionPopover(panel, trigger), true);
+  });
+
+  document.addEventListener('submit', (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || pendingForms.has(form)) {
+      pendingForms.delete(form);
+      return;
+    }
+    let message = form.dataset.ecoConfirm || '';
+    if (form.dataset.ecoConfirmDeactivate === 'true') {
+      const status = form.querySelector('[name=status]');
+      if (form.dataset.currentStatus !== 'Active' || status?.value !== 'Disabled') return;
+      message = 'Disable this active user account? The user will be signed out.';
+    }
+    if (form.dataset.ecoApproval === 'true' && event.submitter?.name === 'decision') {
+      message = `${event.submitter.value} this disposal request?`;
+    }
+    if (!message || !confirmDialog) return;
+    event.preventDefault();
+    pendingConfirmation = {form, submitter: event.submitter};
+    confirmDialog.querySelector('#eco-confirm-message').textContent = message;
+    showDialog(confirmDialog);
+  });
+
+  document.querySelectorAll('[data-eco-confirm-accept]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const pending = pendingConfirmation;
+      pendingConfirmation = null;
+      closeDialog(confirmDialog);
+      if (!pending) return;
+      pendingForms.add(pending.form);
+      if (pending.form.requestSubmit) pending.form.requestSubmit(pending.submitter);
+      else pending.form.submit();
+    });
+  });
+
+  document.querySelectorAll('[data-eco-confirm-cancel]').forEach((button) => {
+    button.addEventListener('click', () => {
+      pendingConfirmation = null;
+      closeDialog(confirmDialog);
+    });
+  });
+
+  document.querySelectorAll('.multi-select').forEach((control) => {
+    const summary = control.querySelector('[data-multi-select-summary]');
+    const placeholder = summary?.dataset.placeholder || 'Select options';
+    const updateSummary = () => {
+      const count = control.querySelectorAll('input[type=checkbox]:checked').length;
+      summary.textContent = `${placeholder}: ${count ? `${count} selected` : 'Choose...'}`;
+    };
+    control.addEventListener('change', updateSummary);
+    control.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && control.open) {
+        control.open = false;
+        summary.focus();
+      }
+    });
+    updateSummary();
+  });
+  document.querySelectorAll('[data-manual-asset-select]').forEach((select) => {
+    const details = select.form?.querySelector('[data-manual-asset-fields]');
+    if (!details) return;
+    const syncManualAssetFields = () => {
+      details.open = select.value === 'other';
+    };
+    select.addEventListener('change', syncManualAssetFields);
+    syncManualAssetFields();
+  });
+  document.addEventListener('pointerdown', (event) => {
+    document.querySelectorAll('.multi-select[open]').forEach((control) => {
+      if (!control.contains(event.target)) control.open = false;
+    });
+  });
+})();
 """
 
 
@@ -485,7 +1105,15 @@ class App(BaseHTTPRequestHandler):
         return [("Set-Cookie", "; ".join(parts))]
 
     def secure_cookie(self):
-        return bool(os.environ.get("CODESPACE_NAME") or os.environ.get("ITOPS_COOKIE_SECURE") == "1")
+        configured = os.environ.get("ITOPS_COOKIE_SECURE", "").strip().lower()
+        if configured in ("1", "true", "yes"):
+            return True
+        if configured in ("0", "false", "no"):
+            return False
+        host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return False
+        return bool(os.environ.get("CODESPACE_NAME"))
 
     def parse_cookies(self):
         cookie = SimpleCookie()
@@ -558,10 +1186,25 @@ class App(BaseHTTPRequestHandler):
                 f"<form method='post' action='/logout'>{csrf_input(user)}<button class='secondary'>Log out</button></form></div>"
             )
             shell = f"<div class='layout'><aside><div class='brand'>{e(org_name)}</div><nav class='nav'>{nav}</nav>{identity}</aside><main class='main'>"
-            closing = password_script + "</main></div></body></html>"
+            global_popouts = (
+                "<dialog class='eco-modal' id='eco-detail-modal' aria-labelledby='eco-detail-title'>"
+                "<div class='eco-modal-header'><h2 id='eco-detail-title'>Record details</h2>"
+                "<button type='button' class='secondary' data-eco-close aria-label='Close details'>Close</button></div>"
+                "<div class='eco-modal-content'><dl id='eco-detail-list'></dl></div></dialog>"
+                "<dialog class='eco-modal' id='eco-confirm-modal' aria-labelledby='eco-confirm-title'>"
+                "<div class='eco-modal-header'><h2 id='eco-confirm-title'>Please confirm</h2></div>"
+                "<div class='eco-modal-content'><p id='eco-confirm-message'></p></div>"
+                "<div class='eco-confirm-actions'><button type='button' class='secondary' data-eco-confirm-cancel>Cancel</button>"
+                "<button type='button' data-eco-confirm-accept>Confirm</button></div></dialog>"
+            )
+            closing = (
+                password_script + "<script src='/custom-select.js' defer></script>"
+                + "<script src='/eco-popouts.js' defer></script>"
+                + global_popouts + "</main></div></body></html>"
+            )
         else:
             shell = "<main class='auth panel'>"
-            closing = password_script + "</main></body></html>"
+            closing = password_script + "<script src='/custom-select.js' defer></script></main></body></html>"
         body_class = "" if user else " class='auth-page'"
         if not user and urllib.parse.urlsplit(self.path).path == "/login":
             heading = (
@@ -596,7 +1239,13 @@ class App(BaseHTTPRequestHandler):
         content_type = self.headers.get("Content-Type", "")
         if content_type.lower().startswith("application/x-www-form-urlencoded"):
             parsed = urllib.parse.parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
-            return {key: values[-1].strip() for key, values in parsed.items()}, {}
+            fields = {}
+            for key, values in parsed.items():
+                if key.endswith("[]"):
+                    fields[key[:-2]] = [value.strip() for value in values]
+                else:
+                    fields[key] = values[-1].strip()
+            return fields, {}
         if content_type.lower().startswith("multipart/form-data"):
             message = email.parser.BytesParser(policy=email.policy.default).parsebytes(
                 b"Content-Type: " + content_type.encode("ascii", "replace") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body
@@ -612,7 +1261,11 @@ class App(BaseHTTPRequestHandler):
                     files[key] = (filename, data, part.get_content_type())
                 else:
                     charset = part.get_content_charset() or "utf-8"
-                    fields[key] = data.decode(charset, "replace").strip()
+                    value = data.decode(charset, "replace").strip()
+                    if key.endswith("[]"):
+                        fields.setdefault(key[:-2], []).append(value)
+                    else:
+                        fields[key] = value
             return fields, files
         if not body:
             return {}, {}
@@ -633,13 +1286,13 @@ class App(BaseHTTPRequestHandler):
             return ("Admin", "IT Engineer", "Manager") if method == "GET" else ("Admin", "IT Engineer")
         if path in ("/", "/password", "/logout", "/theme"):
             return ()
-        if path in ("/assets", "/asset/save", "/asset/delete"):
+        if path in ("/assets", "/asset/save", "/asset/delete", "/assets/import", "/assets/import-template.csv"):
             return ("Admin", "IT Engineer")
         if path in ("/ewaste/new", "/ewaste/save", "/ewaste/transition"):
             return ("Admin", "IT Engineer")
         if path in ("/ewaste/approve",):
             return ("Admin", "Manager")
-        if path in ("/tasks", "/task/save", "/done"):
+        if path in ("/tasks", "/task/save", "/done", "/maintenance/plan"):
             return ("Admin", "IT Engineer")
         if path in ("/report", "/export"):
             return ("Admin", "IT Engineer", "Manager")
@@ -659,6 +1312,10 @@ class App(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/show-password.js":
             return self.send(PASSWORD_TOGGLE_JS, ctype="text/javascript; charset=utf-8")
+        if path == "/custom-select.js":
+            return self.send(CUSTOM_SELECT_JS, ctype="text/javascript; charset=utf-8")
+        if path == "/eco-popouts.js":
+            return self.send(ECO_POPOUT_JS, ctype="text/javascript; charset=utf-8")
         args = {k: v[-1] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).items()}
         user = self.current_user()
         if path in ("/login", "/register"):
@@ -679,6 +1336,8 @@ class App(BaseHTTPRequestHandler):
             return self.password_page(user)
         if path == "/assets":
             return self.assets_page(user, args)
+        if path == "/assets/import-template.csv":
+            return self.asset_import_template(user)
         if path in ("/ewaste", "/ewaste/new"):
             return self.ewaste_page(user, args)
         if path == "/tasks":
@@ -712,7 +1371,9 @@ class App(BaseHTTPRequestHandler):
     def get_public(self, path, user):
         if user and not user["must_change_password"]:
             return self.redirect("/")
-        csrf = secrets.token_urlsafe(32)
+        csrf = self.parse_cookies().get("itops_anon_csrf", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", csrf):
+            csrf = secrets.token_urlsafe(32)
         csrf_field = f"<input type='hidden' name='csrf' value='{e(csrf)}'>"
         csrf_cookie = self.cookie_headers("itops_anon_csrf", csrf, 900, self.secure_cookie())
         if path == "/login":
@@ -853,6 +1514,8 @@ class App(BaseHTTPRequestHandler):
             return self.redirect("/", self.cookie_headers("itops_session", token, SESSION_SECONDS, self.secure_cookie()))
         if path == "/asset/save":
             return self.save_asset(fields, files, user)
+        if path == "/assets/import":
+            return self.import_assets(files.get("inventory_file"), user)
         if path == "/asset/delete":
             asset_id = self.positive_id(fields.get("id"), "Asset")
             linked = q("SELECT id FROM ewaste WHERE asset_id=? UNION SELECT id FROM task WHERE asset_id=? LIMIT 1", (asset_id, asset_id))
@@ -876,6 +1539,8 @@ class App(BaseHTTPRequestHandler):
             return self.save_task(fields, user)
         if path == "/done":
             return self.complete_task(fields, user)
+        if path == "/maintenance/plan":
+            return self.create_maintenance_plan(fields, user)
         if path == "/request/fault":
             return self.save_request(fields, user, "fault")
         if path == "/request/pickup":
@@ -917,6 +1582,69 @@ class App(BaseHTTPRequestHandler):
         values = rows[0]["value"].splitlines() if rows else ["IT"]
         return tuple(dict.fromkeys(value.strip() for value in values if value.strip()))
 
+    @staticmethod
+    def maintenance_user_choices(active_only=True):
+        condition = "WHERE status='Active' " if active_only else ""
+        rows = q(
+            "SELECT id,username,full_name,status FROM users " + condition + "ORDER BY full_name,username"
+        )
+        return [
+            (str(row["id"]), f"{row['full_name']} ({row['username']})" +
+             ("" if row["status"] == "Active" else f" - {row['status']}"))
+            for row in rows
+        ]
+
+    @staticmethod
+    def maintenance_locations():
+        return [
+            row["location"] for row in q(
+                "SELECT DISTINCT location FROM assets WHERE TRIM(location)!='' ORDER BY location"
+            )
+        ]
+
+    @staticmethod
+    def checkbox_values(fields, name, choices, label, required=False):
+        raw = fields.get(name, [])
+        if isinstance(raw, str):
+            raw = [raw] if raw else []
+        if not isinstance(raw, list):
+            raise ValueError(f"Choose valid {label.lower()}.")
+        allowed = {str(value) for value, _label in choices}
+        selected = list(dict.fromkeys(str(value) for value in raw if str(value)))
+        if any(value not in allowed for value in selected):
+            raise ValueError(f"Choose {label.lower()} from the listed options.")
+        if required and not selected:
+            raise ValueError(f"Select at least one {label.lower()}.")
+        return selected
+
+    def display_user_ids(self, values):
+        identifiers = stored_list(values)
+        if not identifiers:
+            return ""
+        numeric_ids = [value for value in identifiers if value.isdigit()]
+        rows = q(
+            "SELECT id,full_name,username FROM users WHERE id IN ("
+            + ",".join("?" for _ in numeric_ids) + ")",
+            tuple(int(value) for value in numeric_ids),
+        ) if numeric_ids else []
+        names = {str(row["id"]): f"{row['full_name']} ({row['username']})" for row in rows}
+        return ", ".join(names.get(value, value) for value in identifiers)
+
+    @staticmethod
+    def display_values(values):
+        return ", ".join(stored_list(values))
+
+    def validate_maintenance_selections(self, fields, allow_inactive=False, extra_departments=(), extra_locations=()):
+        user_choices = self.maintenance_user_choices(active_only=not allow_inactive)
+        assignees = self.checkbox_values(fields, "assignees", user_choices, "users")
+        departments = tuple(dict.fromkeys(self.departments() + tuple(extra_departments)))
+        department_choices = [(value, value) for value in departments]
+        selected_departments = self.checkbox_values(fields, "departments", department_choices, "departments")
+        locations = tuple(dict.fromkeys(tuple(self.maintenance_locations()) + tuple(extra_locations)))
+        location_choices = [(value, value) for value in locations]
+        selected_locations = self.checkbox_values(fields, "locations", location_choices, "locations")
+        return assignees, selected_departments, selected_locations
+
     def password_page(self, user):
         body = (
             "<p>A password reset requires a one-time temporary password. Set a new password to continue.</p>"
@@ -934,8 +1662,16 @@ class App(BaseHTTPRequestHandler):
             faults = q("SELECT * FROM fault_requests WHERE department=? ORDER BY created_at DESC LIMIT 10", (user["department"],))
             pickups = q("SELECT * FROM pickup_requests WHERE department=? ORDER BY created_at DESC LIMIT 10", (user["department"],))
             body = (
-                f"<div class='cards'><div class='card'><strong>{len([r for r in faults if r['status']=='Open'])}</strong><span>Open faults</span></div>"
-                f"<div class='card'><strong>{len([r for r in pickups if r['status']=='Pending'])}</strong><span>Pending pickups</span></div></div>"
+                "<div class='cards'>"
+                + eco_kpi(
+                    len([r for r in faults if r["status"] == "Open"]), "Open faults",
+                    "; ".join(row["title"] for row in faults if row["status"] == "Open") or "No open faults.",
+                )
+                + eco_kpi(
+                    len([r for r in pickups if r["status"] == "Pending"]), "Pending pickups",
+                    "; ".join(row["item"] for row in pickups if row["status"] == "Pending") or "No pending pickups.",
+                )
+                + "</div>"
                 "<div class='actions'><a class='button' href='/request/fault'>Report a fault</a>"
                 "<a class='button secondary' href='/request/pickup'>Request e-waste pickup</a></div>"
                 "<h2>Department requests</h2>" + self.request_tables(user, faults, pickups)
@@ -949,12 +1685,26 @@ class App(BaseHTTPRequestHandler):
         pickup_count = q("SELECT COUNT(*) AS n FROM pickup_requests WHERE status='Pending'")[0]["n"]
         role_extras = ""
         if role in ("Admin", "Manager"):
-            role_extras = f"<div class='card'><strong>{len(approvals)}</strong><span>Disposal approvals pending</span></div>"
+            details = "; ".join(
+                f"{row['asset_id'] or 'Unlinked'}: {row['reason']}" for row in approvals
+            ) or "No disposal approvals are pending."
+            role_extras = eco_kpi(len(approvals), "Disposal approvals pending", details)
+        due_details = "; ".join(f"{row['title']} (due {row['next_due']})" for row in due) or "No maintenance is due this week."
+        ewaste_details = "; ".join(f"{row['reason']} ({row['status']})" for row in pending[:8]) or "No e-waste awaiting disposal."
+        if role in ("Admin", "IT Engineer"):
+            fault_details = "; ".join(row["title"] for row in q("SELECT title FROM fault_requests WHERE status='Open' ORDER BY created_at DESC LIMIT 8")) or "No open fault reports."
+            pickup_details = "; ".join(row["item"] for row in q("SELECT item FROM pickup_requests WHERE status='Pending' ORDER BY created_at DESC LIMIT 8")) or "No pending pickup requests."
+        else:
+            fault_details = f"{open_faults} fault reports are open."
+            pickup_details = f"{pickup_count} pickups are pending."
         body = (
-            f"<div class='cards'><div class='card'><strong>{len(due)}</strong><span>Maintenance due this week</span></div>"
-            f"<div class='card'><strong>{len(pending)}</strong><span>E-waste not yet disposed</span></div>"
-            f"<div class='card'><strong>{open_faults}</strong><span>Open fault reports</span></div>"
-            f"<div class='card'><strong>{pickup_count}</strong><span>Pickup requests pending</span></div>{role_extras}</div>"
+            "<div class='cards'>"
+            + eco_kpi(len(due), "Maintenance due this week", due_details)
+            + eco_kpi(len(pending), "E-waste not yet disposed", ewaste_details)
+            + eco_kpi(open_faults, "Open fault reports", fault_details)
+            + eco_kpi(pickup_count, "Pickup requests pending", pickup_details)
+            + role_extras
+            + "</div>"
             "<h2>Maintenance due / overdue</h2>" + self.task_table(due, user)
         )
         if role in ("Admin", "IT Engineer"):
@@ -973,10 +1723,32 @@ class App(BaseHTTPRequestHandler):
         if args.get("id"):
             found = q("SELECT * FROM assets WHERE id=?", (args["id"],))
             edit = found[0] if found else None
-        body = self.asset_form(user, edit) + (
-            "<form class='filters' method='get'><label>Search<input name='q' value='" + e(args.get("q", "")) + "' placeholder='Tag, name, serial, department'></label>"
+        drawer_title = "Edit asset" if edit else "Add asset"
+        drawer = eco_drawer("asset-editor", drawer_title, self.asset_form(user, edit), bool(edit))
+        action = (
+            "<div class='eco-page-actions'>"
+            + (
+                "<a class='button secondary' href='/assets'>Back to inventory</a>"
+                if edit else
+                "<button type='button' class='eco-drawer-trigger' data-eco-open='asset-editor'>+ Add Asset</button>"
+            )
+            + "</div>"
+        )
+        filters = (
+            "<form class='filters' method='get'><label>Search<input name='q' value='" + e(args.get("q", ""))
+            + "' placeholder='Tag, name, serial, department'></label>"
             + field("status", "Status", value=args.get("status", ""), choices=("",) + ASSET_STATUSES)
-            + "<button>Filter</button></form><h2>Inventory</h2>" + self.asset_table(rows)
+            + "<button>Filter</button></form>"
+        )
+        body = (
+            "<section class='panel'><h2>Import assets from CSV</h2>"
+            + "<p class='muted'>Use the <a href='/assets/import-template.csv'>CSV template</a>. Required columns: asset_tag and either name or asset_type. If name is omitted, asset_type becomes the asset name and category. The importer also recognizes asset_code, assigned_user, serial_no, os, and ram headers; an id column is ignored. A CSV status of 'Checked' is treated as 'In service'. Duplicate tags are imported with a unique numeric suffix, and imports are all-or-nothing.</p>"
+            + form_start("/assets/import", user, "multipart/form-data")
+            + field("inventory_file", "CSV inventory file (max 5 MB)", "file", required=True, extra=" accept='.csv,text/csv'")
+            + "<button>Import assets</button></form></section>"
+            + action + drawer
+            + "<div class='eco-page-actions'>" + eco_popover("asset-filters", "Filters", filters) + "</div>"
+            + "<h2>Inventory</h2>" + self.asset_table(rows)
         )
         if edit:
             asset_id = edit["id"]
@@ -994,8 +1766,179 @@ class App(BaseHTTPRequestHandler):
             )
         return self.page("Asset inventory", body, user)
 
+    def asset_import_template(self, user):
+        output = io.StringIO(newline="")
+        csv.writer(output).writerow(ASSET_IMPORT_COLUMNS)
+        return self.send(
+            output.getvalue(),
+            ctype="text/csv; charset=utf-8",
+            headers=(("Content-Disposition", "attachment; filename=asset-inventory-template.csv"),),
+        )
+
+    def import_assets(self, uploaded, user):
+        if not uploaded or not uploaded[1]:
+            raise ValueError("Choose a CSV inventory file to import.")
+        original, data, _content_type = uploaded
+        if os.path.splitext(os.path.basename(original))[1].lower() != ".csv":
+            raise ValueError("Inventory import must be a CSV file.")
+        if len(data) > MAX_ASSET_FILE_BYTES:
+            raise ValueError("Inventory CSV must be 5 MB or smaller.")
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise ValueError("Inventory CSV must use UTF-8 encoding.") from None
+
+        try:
+            reader = csv.DictReader(io.StringIO(text, newline=""))
+            if not reader.fieldnames:
+                raise ValueError("Inventory CSV must include a header row.")
+            aliases = {"asset_name": "name", "serial_number": "serial"}
+            aliases.update({
+                "asset_code": "asset_tag",
+                "asset_type": "category",
+                "assigned_user": "assigned_to",
+                "serial_no": "serial",
+                "os": "operating_system",
+                "ram": "memory",
+                "id": None,
+            })
+            normalized = [
+                aliases.get(
+                    re.sub(r"[\s-]+", "_", header.strip().lower()),
+                    re.sub(r"[\s-]+", "_", header.strip().lower()),
+                )
+                for header in reader.fieldnames
+            ]
+            mapped_columns = [column for column in normalized if column is not None]
+            if len(set(mapped_columns)) != len(mapped_columns):
+                raise ValueError("Inventory CSV contains duplicate column names.")
+            unknown = sorted(set(mapped_columns) - set(ASSET_IMPORT_COLUMNS))
+            if unknown:
+                raise ValueError(f"Inventory CSV contains unsupported columns: {', '.join(unknown)}.")
+            missing = {"asset_tag"} - set(mapped_columns)
+            if not ({"name", "category"} & set(mapped_columns)):
+                missing.add("name or asset_type")
+            if missing:
+                raise ValueError(f"Inventory CSV is missing required columns: {', '.join(sorted(missing))}.")
+
+            imported = []
+            seen_tags = set()
+            lengths = {
+                "asset_tag": 80, "name": 150, "category": 100, "serial": 100,
+                "department": 100, "location": 150, "assigned_to": 100, "manufacturer": 100,
+                "model": 100, "operating_system": 100, "processor": 150, "memory": 50,
+                "storage": 100, "condition": 50, "cost": 50, "purchase_date": 30,
+            }
+            for line_number, raw in enumerate(reader, start=2):
+                if None in raw:
+                    raise ValueError(f"CSV row {line_number} has more values than the header.")
+                row = {
+                    normalized[index]: (value or "").strip()
+                    for index, value in enumerate(raw.values())
+                    if normalized[index] is not None
+                }
+                if not any(row.values()):
+                    continue
+                tag = row.get("asset_tag", "")
+                name = row.get("name", "") or row.get("category", "")
+                if not tag or not name:
+                    raise ValueError(f"CSV row {line_number} requires an asset tag and either a name or asset type.")
+                for column, maximum in lengths.items():
+                    if len(row.get(column, "")) > maximum:
+                        raise ValueError(f"CSV row {line_number} has a {column.replace('_', ' ')} longer than {maximum} characters.")
+                seen_tags.add(tag)
+                raw_status = row.get("status", "")
+                status_key = re.sub(r"[\s_-]+", " ", raw_status.casefold()).strip()
+                status_options = {
+                    re.sub(r"[\s_-]+", " ", option.casefold()).strip(): option
+                    for option in ASSET_STATUSES
+                }
+                status = (
+                    status_options.get(status_key) or ASSET_IMPORT_STATUS_ALIASES.get(status_key)
+                    if raw_status else "In service"
+                )
+                if status is None:
+                    accepted = ", ".join(ASSET_STATUSES)
+                    raise ValueError(
+                        f"CSV row {line_number} has invalid asset status '{raw_status[:80]}'. "
+                        f"Choose one of: {accepted}."
+                    )
+                imported.append((line_number, (
+                    tag, name, row.get("category", ""), row.get("serial", ""),
+                    row.get("department", ""), row.get("location", ""), status,
+                    row.get("assigned_to", ""), row.get("manufacturer", ""), row.get("model", ""),
+                    row.get("operating_system", ""), row.get("processor", ""), row.get("memory", ""),
+                    row.get("storage", ""), row.get("condition", ""), row.get("cost", ""),
+                    row.get("purchase_date", ""),
+                )))
+                if len(imported) > MAX_ASSET_IMPORT_ROWS:
+                    raise ValueError(f"Inventory CSV cannot contain more than {MAX_ASSET_IMPORT_ROWS} assets.")
+        except csv.Error as err:
+            raise ValueError(f"Could not read inventory CSV: {err}") from None
+        if not imported:
+            raise ValueError("Inventory CSV does not contain any asset rows.")
+
+        now = now_text()
+        with closing(connect()) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            used_tags = {row["asset_tag"] for row in con.execute("SELECT asset_tag FROM assets")}
+            prepared = []
+            renamed_tags = []
+            for line_number, values in imported:
+                tag = values[0]
+                if tag in used_tags:
+                    suffix = 2
+                    while True:
+                        suffix_text = f"-{suffix}"
+                        candidate = f"{tag[:80 - len(suffix_text)]}{suffix_text}"
+                        if candidate not in used_tags:
+                            break
+                        suffix += 1
+                    values = (candidate,) + values[1:]
+                    renamed_tags.append({"row": line_number, "from": tag, "to": candidate})
+                used_tags.add(values[0])
+                prepared.append(values + (now, now))
+            con.executemany(
+                "INSERT INTO assets(asset_tag,name,category,serial,department,location,status,assigned_to,"
+                "manufacturer,model,operating_system,processor,memory,storage,condition,cost,purchase_date,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                prepared,
+            )
+            con.execute(
+                "INSERT INTO audit_log(actor_id,actor_name,action,entity,entity_id,details,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    user["id"], user["username"], "import", "asset", "",
+                    json.dumps({"count": len(imported), "renamed_tags": renamed_tags}, ensure_ascii=False), now,
+                ),
+            )
+        message = f"{len(imported)} assets imported"
+        if renamed_tags:
+            message += f"; {len(renamed_tags)} duplicate tags renamed with numeric suffixes"
+        return self.redirect(f"/assets?message={urllib.parse.quote_plus(message)}")
+
     def asset_form(self, user, row=None):
         data = dict(row) if row else {}
+        department_values = list(self.departments())
+        current_department = data.get("department", "")
+        if current_department and current_department not in department_values:
+            department_values.append(current_department)
+        department_choices = [("", "Choose a department...")] + [
+            (value, value) for value in department_values
+        ]
+        user_choices = [("", "Choose a user...")]
+        user_choices.extend(
+            (
+                f"{full_name} ({username})",
+                f"{full_name} ({username}) - {status}",
+            )
+            for _ident, username, full_name, status in q(
+                "SELECT id,username,full_name,status FROM users ORDER BY full_name,username"
+            )
+        )
+        current_assignee = data.get("assigned_to", "")
+        if current_assignee and current_assignee not in {value for value, _label in user_choices}:
+            user_choices.append((current_assignee, f"{current_assignee} (current assignment)"))
         body = form_start("/asset/save", user, "multipart/form-data")
         if row:
             body += f"<input type='hidden' name='id' value='{row['id']}'>"
@@ -1005,10 +1948,25 @@ class App(BaseHTTPRequestHandler):
             + field("name", "Asset name", value=data.get("name", ""), required=True)
             + field("category", "Category", value=data.get("category", ""))
             + field("serial", "Serial number", value=data.get("serial", ""))
-            + field("department", "Department", value=data.get("department", ""))
+            + field(
+                "department", "Department", value=current_department,
+                choices=department_choices,
+            )
             + field("location", "Location", value=data.get("location", ""))
             + field("status", "Status", value=data.get("status", "In service"), choices=ASSET_STATUSES)
-            + field("assigned_to", "Assigned to", value=data.get("assigned_to", ""))
+            + field(
+                "assigned_to", "Assigned to", value=current_assignee,
+                choices=user_choices,
+            )
+            + field("manufacturer", "Manufacturer", value=data.get("manufacturer", ""))
+            + field("model", "Model", value=data.get("model", ""))
+            + field("operating_system", "Operating system", value=data.get("operating_system", ""))
+            + field("processor", "Processor", value=data.get("processor", ""))
+            + field("memory", "RAM", value=data.get("memory", ""))
+            + field("storage", "Storage", value=data.get("storage", ""))
+            + field("condition", "Condition", value=data.get("condition", ""))
+            + field("cost", "Cost", value=data.get("cost", ""))
+            + field("purchase_date", "Purchase date", value=data.get("purchase_date", ""))
             + field("attachment", "Upload asset document (PDF, image, Office document, TXT, or CSV; max 5 MB)", "file")
             + "</div>"
             + (f"<p>Current file: <a href='/asset-file/{e(data['attachment_file'])}'>{e(data['attachment_name'] or 'Download attachment')}</a></p>" if data.get("attachment_file") else "")
@@ -1043,11 +2001,20 @@ class App(BaseHTTPRequestHandler):
                 raise ValueError("Asset file must be a PDF, PNG, JPEG, Office document, TXT, or CSV file.")
             if len(upload_data) > MAX_ASSET_FILE_BYTES:
                 raise ValueError("Asset file must be 5 MB or smaller.")
-        names = ("asset_tag", "name", "category", "serial", "department", "location", "status", "assigned_to")
+        names = (
+            "asset_tag", "name", "category", "serial", "department", "location", "status", "assigned_to",
+            "manufacturer", "model", "operating_system", "processor", "memory", "storage", "condition", "cost",
+            "purchase_date",
+        )
         values = (
             tag, name, fields.get("category", "")[:100], fields.get("serial", "")[:100],
             fields.get("department", "")[:100], fields.get("location", "")[:150], status,
             fields.get("assigned_to", "")[:100],
+            fields.get("manufacturer", "")[:100], fields.get("model", "")[:100],
+            fields.get("operating_system", "")[:100], fields.get("processor", "")[:150],
+            fields.get("memory", "")[:50], fields.get("storage", "")[:100],
+            fields.get("condition", "")[:50], fields.get("cost", "")[:50],
+            fields.get("purchase_date", "")[:30],
         )
         if fields.get("id"):
             existing = q("SELECT * FROM assets WHERE id=?", (asset_id,))
@@ -1055,15 +2022,18 @@ class App(BaseHTTPRequestHandler):
                 raise ValueError("Asset was not found.")
             old_attachment = existing[0]["attachment_file"]
             run(
-                "UPDATE assets SET asset_tag=?,name=?,category=?,serial=?,department=?,location=?,status=?,assigned_to=?,updated_at=? WHERE id=?",
+                "UPDATE assets SET asset_tag=?,name=?,category=?,serial=?,department=?,location=?,status=?,assigned_to=?,"
+                "manufacturer=?,model=?,operating_system=?,processor=?,memory=?,storage=?,condition=?,cost=?,purchase_date=?,"
+                "updated_at=? WHERE id=?",
                 values + (now_text(), asset_id),
             )
             action = "update"
             details = {"changes": field_changes(existing[0], dict(zip(names, values)))}
         else:
             asset_id, _ = run(
-                "INSERT INTO assets(asset_tag,name,category,serial,department,location,status,assigned_to,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO assets(asset_tag,name,category,serial,department,location,status,assigned_to,"
+                "manufacturer,model,operating_system,processor,memory,storage,condition,cost,purchase_date,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 values + (now_text(), now_text()),
             )
             old_attachment = ""
@@ -1122,15 +2092,20 @@ class App(BaseHTTPRequestHandler):
         can_edit = user["role"] in ("Admin", "IT Engineer")
         body = ""
         if can_edit and not row:
-            body = self.ewaste_form(user, None, assets)
-        elif can_edit and row and row["approval_status"] == "Approved":
             body = (
+                "<div class='eco-page-actions'><button type='button' class='eco-drawer-trigger' "
+                "data-eco-open='ewaste-editor'>+ New Disposal Request</button></div>"
+                + eco_drawer("ewaste-editor", "New disposal request", self.ewaste_form(user, None, assets))
+            )
+        elif can_edit and row and row["approval_status"] == "Approved":
+            drawer_content = (
                 f"<p>Approval: {status_badge(row['approval_status'])} | Disposal status: {status_badge(row['status'])}</p>"
                 + self.transition_form(user, row)
                 + (f"<p>Certificate: <a href='/certificate/{e(row['certificate_file'])}'>Download certificate</a></p>" if row["certificate_file"] else "")
             )
+            body = eco_drawer("ewaste-editor", "Update disposal", drawer_content, True)
         elif can_edit and row and row["status"] == "Collected":
-            body = self.ewaste_form(user, row, assets)
+            body = eco_drawer("ewaste-editor", "Edit disposal request", self.ewaste_form(user, row, assets), True)
         elif row:
             body = f"<p>Disposal status: {status_badge(row['status'])} | Approval: {status_badge(row['approval_status'])}</p>"
         rows = q(
@@ -1141,11 +2116,15 @@ class App(BaseHTTPRequestHandler):
             (args.get("status", ""), args.get("status", ""), args.get("approval", ""), args.get("approval", ""),
              args.get("q", ""), *(f"%{args.get('q','')}%" for _ in range(3))),
         )
-        body += (
+        filters = (
             "<form class='filters' method='get'><label>Search<input name='q' value='" + e(args.get("q", "")) + "'></label>"
             + field("status", "Disposal status", value=args.get("status", ""), choices=("",) + EWASTE_STATUSES)
             + field("approval", "Approval", value=args.get("approval", ""), choices=("", "Pending", "Approved", "Rejected"))
-            + "<button>Filter</button></form><h2>E-waste register</h2>" + self.ewaste_table(rows, user)
+            + "<button>Filter</button></form>"
+        )
+        body += (
+            "<div class='eco-page-actions'>" + eco_popover("ewaste-filters", "Filters", filters) + "</div>"
+            + "<h2>E-waste register</h2>" + self.ewaste_table(rows, user)
         )
         if user["role"] in ("Admin", "Manager"):
             pending = q("SELECT * FROM ewaste WHERE approval_status='Pending' ORDER BY entry_date")
@@ -1154,11 +2133,28 @@ class App(BaseHTTPRequestHandler):
 
     def ewaste_form(self, user, row, assets):
         data = dict(row) if row else {}
+        asset_choices = option_rows(assets, "Choose an inventory asset...")
+        asset_choices.append(("other", "Other asset (manual entry)"))
+        manual_asset = not data.get("asset_id") and row is not None
         body = form_start("/ewaste/save", user)
         if row:
             body += f"<input type='hidden' name='id' value='{row['id']}'>"
         body += "<div class='grid'>" + field(
-            "asset_id", "Linked asset", value=data.get("asset_id", ""), required=True, choices=option_rows(assets)
+            "asset_id", "Linked asset", value=data.get("asset_id") or ("other" if manual_asset else ""),
+            required=True, choices=asset_choices, extra=" data-manual-asset-select",
+        )
+        body += (
+            "<details class='manual-asset-details' data-manual-asset-fields"
+            + (" open" if manual_asset else "")
+            + "><summary>Manual asset details</summary>"
+            "<p class='muted'>Choose “Other asset (manual entry)” above to add equipment not in inventory.</p>"
+            "<div class='grid'>"
+            + field("manual_asset_tag", "Asset tag / identifier", value=data.get("asset_tag", ""))
+            + field("manual_item", "Asset name / item", value=data.get("item", ""))
+            + field("manual_serial", "Serial number", value=data.get("serial", ""))
+            + field("manual_department", "Department", value=data.get("department", ""))
+            + field("manual_location", "Location", value=data.get("location", ""))
+            + "</div></details>"
         )
         body += (
             field("reason", "Reason for disposal", value=data.get("reason", ""), required=True)
@@ -1182,12 +2178,32 @@ class App(BaseHTTPRequestHandler):
             dt.date.fromisoformat(date)
         except ValueError:
             raise ValueError("Enter a valid collection date.") from None
-        asset_id = self.positive_id(fields.get("asset_id"), "Asset") if fields.get("asset_id") else None
-        if not asset_id:
-            raise ValueError("Choose an asset from the inventory.")
-        asset = q("SELECT * FROM assets WHERE id=?", (asset_id,)) if asset_id else []
-        if asset_id and not asset:
-            raise ValueError("Select an asset that exists in the inventory.")
+        manual_asset = fields.get("asset_id", "").strip() == "other"
+        if manual_asset:
+            asset_id = None
+            asset_tag = fields.get("manual_asset_tag", "").strip()
+            item = fields.get("manual_item", "").strip()
+            serial = fields.get("manual_serial", "").strip()
+            department = fields.get("manual_department", "").strip()
+            location = fields.get("manual_location", "").strip()
+            if not asset_tag or not item:
+                raise ValueError("Enter an asset tag and name for the manual asset.")
+            if len(asset_tag) > 80 or len(item) > 150 or len(serial) > 100:
+                raise ValueError("Manual asset tag, name, or serial number is too long.")
+            if len(department) > 100 or len(location) > 150:
+                raise ValueError("Manual asset department or location is too long.")
+        else:
+            asset_id = self.positive_id(fields.get("asset_id"), "Asset") if fields.get("asset_id") else None
+            if not asset_id:
+                raise ValueError("Choose an inventory asset or select manual entry.")
+            asset = q("SELECT * FROM assets WHERE id=?", (asset_id,))
+            if not asset:
+                raise ValueError("Select an asset that exists in the inventory.")
+            asset_tag = asset[0]["asset_tag"]
+            item = asset[0]["category"] or asset[0]["name"]
+            serial = asset[0]["serial"]
+            department = asset[0]["department"]
+            location = asset[0]["location"]
         if fields.get("data_bearing") not in ("Yes", "No"):
             raise ValueError("Choose whether the asset contains data.")
         reason = fields.get("reason", "").strip()
@@ -1202,12 +2218,12 @@ class App(BaseHTTPRequestHandler):
                 raise ValueError("Approved or processed disposals cannot be edited.")
             updates = {
                 "asset_id": asset_id,
-                "asset_tag": asset[0]["asset_tag"] if asset else existing[0]["asset_tag"],
-                "item": (asset[0]["category"] or asset[0]["name"]) if asset else existing[0]["item"],
-                "serial": asset[0]["serial"] if asset else existing[0]["serial"],
-                "department": asset[0]["department"] if asset else existing[0]["department"],
+                "asset_tag": asset_tag,
+                "item": item,
+                "serial": serial,
+                "department": department,
                 "reason": reason[:500],
-                "location": asset[0]["location"] if asset else existing[0]["location"],
+                "location": location,
                 "data_bearing": fields["data_bearing"],
                 "recycler": fields.get("recycler", "")[:150],
                 "entry_date": date,
@@ -1229,9 +2245,8 @@ class App(BaseHTTPRequestHandler):
                 "INSERT INTO ewaste(asset_id,asset_tag,item,serial,department,reason,location,data_bearing,status,"
                 "wipe_method,recycler,certificate,entry_date,approval_status,created_by) "
                 "VALUES(?,?,?,?,?,?,?,?,'Collected','','','',?,'Pending',?)",
-                (asset_id, asset[0]["asset_tag"] if asset else "", asset[0]["category"] or asset[0]["name"] if asset else "",
-                 asset[0]["serial"] if asset else "", asset[0]["department"] if asset else "",
-                 reason[:500], asset[0]["location"] if asset else "", fields["data_bearing"], date, user["id"]),
+                (asset_id, asset_tag, item, serial, department,
+                 reason[:500], location, fields["data_bearing"], date, user["id"]),
             )
             action = "create"
             details = {
@@ -1338,7 +2353,9 @@ class App(BaseHTTPRequestHandler):
             action = ""
             if user["role"] in ("Admin", "Manager"):
                 action = (
-                    form_start("/ewaste/approve", user)
+                    form_start("/ewaste/approve", user).replace(
+                        "<form ", "<form data-eco-approval='true' ", 1
+                    )
                     + f"<input type='hidden' name='id' value='{row['id']}'>"
                     + "<input name='comment' maxlength='500' placeholder='Decision note'>"
                     + "<div class='actions'><button name='decision' value='Approved'>Approve</button>"
@@ -1362,6 +2379,9 @@ class App(BaseHTTPRequestHandler):
 
     def tasks_page(self, user, args):
         assets = self.active_assets(user)
+        assignee_choices = self.maintenance_user_choices(active_only=False)
+        department_choices = [(value, value) for value in self.departments()]
+        location_choices = [(value, value) for value in self.maintenance_locations()]
         edit = None
         if args.get("id"):
             found = q("SELECT * FROM task WHERE id=?", (args["id"],))
@@ -1369,16 +2389,75 @@ class App(BaseHTTPRequestHandler):
         form = form_start("/task/save", user)
         if edit:
             form += f"<input type='hidden' name='id' value='{edit['id']}'>"
+        category_choices = TASK_CATEGORIES
+        category_required = True
+        if edit and not edit["category"]:
+            category_choices = (("", "Choose a category..."),) + TASK_CATEGORIES
+            category_required = False
         form += (
             "<div class='grid'>"
             + field("asset_id", "Linked asset", value=edit["asset_id"] if edit else "", required=True, choices=option_rows(assets))
             + field("title", "Maintenance task", value=edit["title"] if edit else "", required=True)
+            + field(
+                "category", "Task category", value=edit["category"] if edit else "",
+                required=category_required, choices=category_choices,
+            )
+            + field(
+                "notes", "Notes (required for Other issue)", "textarea",
+                value=edit["notes"] if edit else "",
+            )
             + field("every_days", "Repeat every (days)", "number", edit["every_days"] if edit else "30", True, extra=" min='1'")
             + field("next_due", "Next due", "date", edit["next_due"] if edit else str(dt.date.today()), True)
             + field("owner", "Assigned to", value=edit["owner"] if edit else "")
+            + checkbox_group(
+                "assignees", "Assigned users", assignee_choices,
+                stored_list(edit["assignees"]) if edit else (),
+            )
+            + checkbox_group(
+                "departments", "Departments", department_choices,
+                stored_list(edit["departments"]) if edit else (),
+            )
+            + checkbox_group(
+                "locations", "Locations", location_choices,
+                stored_list(edit["locations"]) if edit else (),
+            )
             + field("active", "Active", value=edit["active"] if edit else "Yes", choices=("Yes", "No"))
             + "</div><button>Save task</button></form>"
         )
+        task_drawer = eco_drawer(
+            "task-editor", "Edit maintenance task" if edit else "Log maintenance",
+            form, bool(edit),
+        )
+        task_action = (
+            "<div class='eco-page-actions'>"
+            + (
+                "<a class='button secondary' href='/tasks'>Back to schedule</a>"
+                if edit else
+                "<button type='button' class='eco-drawer-trigger' data-eco-open='task-editor'>+ Log Maintenance</button>"
+                "<button type='button' class='eco-drawer-trigger' data-eco-open='maintenance-plan-editor'>Log Maintenance Planner</button>"
+            )
+            + "</div>"
+        )
+        plan_tasks = q("SELECT id,title,asset,next_due FROM task WHERE active='Yes' ORDER BY title")
+        plan_task_choices = [("", "Choose a maintenance task...")] + [
+            (str(row["id"]), f"{row['title']} - {row['asset']} (due {row['next_due']})")
+            for row in plan_tasks
+        ]
+        plan_form = (
+            form_start("/maintenance/plan", user)
+            + field("task_id", "Maintenance task", value="", choices=plan_task_choices, required=True)
+            + field(
+                "category", "Task category", value="",
+                choices=(("", "Choose a category..."),) + TASK_CATEGORIES, required=True,
+            )
+            + field("scheduled_for", "Planned date", "date", str(dt.date.today()), True)
+            + checkbox_group("departments", "Departments", department_choices)
+            + checkbox_group("locations", "Locations", location_choices)
+            + checkbox_group("assignees", "Assigned users", assignee_choices)
+            + field("notes", "Plan notes", "textarea")
+            + "<button>Save maintenance plan</button></form>"
+        )
+        plan_drawer = eco_drawer("maintenance-plan-editor", "Plan maintenance", plan_form)
         rows = q(
             "SELECT t.*,a.asset_tag AS linked_tag,a.name AS linked_name FROM task t "
             "LEFT JOIN assets a ON a.id=t.asset_id WHERE (?='' OR t.title LIKE ? OR t.asset LIKE ? OR a.name LIKE ?) "
@@ -1387,11 +2466,70 @@ class App(BaseHTTPRequestHandler):
              args.get("active", ""), args.get("active", ""),
              1 if args.get("overdue") == "1" else 0, str(dt.date.today())),
         )
-        body = (
-            form + "<form class='filters' method='get'><label>Search<input name='q' value='" + e(args.get("q", "")) + "'></label>"
+        filters = (
+            "<form class='filters' method='get'><label>Search<input name='q' value='" + e(args.get("q", "")) + "'></label>"
             + field("active", "Active", value=args.get("active", ""), choices=("", "Yes", "No"))
             + "<label><input type='checkbox' name='overdue' value='1'" + (" checked" if args.get("overdue") == "1" else "") + "> Overdue only</label>"
-            + "<button>Filter</button></form><h2>Maintenance schedule</h2>" + self.task_table(rows, user)
+            + "<button>Filter</button></form>"
+        )
+        start = str(dt.date.today().replace(day=1))
+        end = str(dt.date.today())
+        export_form = (
+            "<form method='get' action='/export'><input type='hidden' name='type' value='maintenance'>"
+            + field("from", "From", "date", start, True)
+            + field("to", "To", "date", end, True)
+            + "<button>Download maintenance log CSV</button></form>"
+        )
+        plans = q(
+            "SELECT p.*,t.title AS task_title,t.asset AS asset_name FROM maintenance_plans p "
+            "JOIN task t ON t.id=p.task_id ORDER BY CASE p.status WHEN 'Planned' THEN 0 ELSE 1 END,p.scheduled_for"
+        )
+        plan_rows = []
+        for plan in plans:
+            action = (
+                f"<a href='/tasks?plan={plan['id']}'>Log maintenance</a>"
+                if plan["status"] == "Planned" else e(plan["status"])
+            )
+            plan_rows.append([
+                e(plan["scheduled_for"]), e(plan["task_title"]), e(plan["category"]), e(plan["asset_name"]),
+                e(self.display_values(plan["departments"])),
+                e(self.display_values(plan["locations"])),
+                e(self.display_user_ids(plan["assignees"])), action,
+            ])
+        plan_log_drawer = ""
+        if args.get("plan"):
+            plan_id = self.positive_id(args["plan"], "Maintenance plan")
+            planned = q(
+                "SELECT p.id AS plan_id,p.task_id,p.scheduled_for,p.assignees AS plan_assignees,"
+                "p.departments AS plan_departments,p.locations AS plan_locations,p.notes AS plan_notes,"
+                "p.status AS plan_status,t.* FROM maintenance_plans p "
+                "JOIN task t ON t.id=p.task_id WHERE p.id=?",
+                (plan_id,),
+            )
+            if not planned:
+                return self.page("Maintenance plan not found", "<p>This plan does not exist.</p>", user, 404)
+            plan = planned[0]
+            if plan["plan_status"] == "Planned":
+                plan_log_drawer = eco_drawer(
+                    "planned-maintenance-log",
+                    f"Log planned maintenance: {plan['title']}",
+                    self.maintenance_log_form(user, plan, plan),
+                    True,
+                )
+            else:
+                plan_log_drawer = "<p class='notice'>This maintenance plan has already been completed.</p>"
+        body = (
+            task_action + task_drawer + plan_drawer + plan_log_drawer
+            + "<div class='eco-page-actions'>"
+            + eco_popover("task-filters", "Filters", filters)
+            + eco_popover("maintenance-log-export", "Export logs", export_form)
+            + "</div>"
+            + "<h2>Maintenance schedule</h2>" + self.task_table(rows, user)
+            + "<h2>Planned maintenance</h2>"
+            + table([
+                "Planned date", "Task", "Task category", "Asset", "Departments",
+                "Locations", "Assigned users", "Action",
+            ], plan_rows)
         )
         return self.page("Scheduled maintenance", body, user)
 
@@ -1411,20 +2549,71 @@ class App(BaseHTTPRequestHandler):
             task_action = f"<a href='/tasks?id={row['id']}'>Edit</a>" if user["role"] in ("Admin", "IT Engineer") else ""
             done = ""
             if row["active"] == "Yes" and user["role"] in ("Admin", "IT Engineer"):
-                done = (
-                    form_start("/done", user) + f"<input type='hidden' name='id' value='{row['id']}'>"
-                    + field("done_on", "Done on", "date", str(today), True)
-                    + field("done_by", "Done by", value=row["owner"] or user["full_name"], required=True)
-                    + field("result", "Result", value="Completed", choices=("Completed", "Issue found"))
-                    + field("notes", "Notes") + "<button>Record completion</button></form>"
-                )
-            output.append([e(row["title"]), e(asset), e(row["every_days"]) + " d", display, e(row["owner"]), task_action, done])
-        return table(["Task", "Asset", "Repeats", "Next due", "Owner", "Edit", "Record completion"], output)
+                done = self.maintenance_log_form(user, row)
+            output.append([
+                e(row["category"]), e(row["title"]), e(row["notes"]), e(asset),
+                e(row["every_days"]) + " d", display, e(row["owner"]),
+                e(self.display_user_ids(row["assignees"])),
+                e(self.display_values(row["departments"])),
+                e(self.display_values(row["locations"])), task_action, done,
+            ])
+        return table([
+            "Category", "Task", "Notes", "Asset", "Repeats", "Next due", "Owner",
+            "Assigned users", "Departments", "Locations", "Edit", "Record completion",
+        ], output)
+
+    def maintenance_log_form(self, user, task, plan=None):
+        assignee_values = stored_list(plan["plan_assignees"]) if plan else stored_list(task["assignees"])
+        department_values = stored_list(plan["plan_departments"]) if plan else stored_list(task["departments"])
+        location_values = stored_list(plan["plan_locations"]) if plan else stored_list(task["locations"])
+        user_choices = self.maintenance_user_choices(active_only=False)
+        user_choices.extend(
+            (value, self.display_user_ids(json.dumps([value])))
+            for value in assignee_values
+            if value not in {choice[0] for choice in user_choices}
+        )
+        departments = tuple(dict.fromkeys(self.departments() + tuple(department_values)))
+        locations = tuple(dict.fromkeys(tuple(self.maintenance_locations()) + tuple(location_values)))
+        body = form_start("/done", user) + f"<input type='hidden' name='id' value='{task['id']}'>"
+        if plan:
+            body += f"<input type='hidden' name='plan_id' value='{plan['plan_id']}'>"
+        body += (
+            "<div class='grid'>"
+            + field(
+                "done_on", "Completed on", "date",
+                plan["scheduled_for"] if plan else str(dt.date.today()), True,
+            )
+            + field("done_by", "Lead / recorded by", value=task["owner"] or user["full_name"], required=True)
+            + field("result", "Result", value="Completed", choices=("Completed", "Issue found"))
+            + "</div>"
+            + checkbox_group("assignees", "Users involved", user_choices, assignee_values)
+            + checkbox_group(
+                "departments", "Departments involved",
+                [(value, value) for value in departments], department_values,
+            )
+            + checkbox_group(
+                "locations", "Locations involved",
+                [(value, value) for value in locations], location_values,
+            )
+            + field("notes", "Notes", "textarea", value=plan["plan_notes"] if plan else "")
+            + "<button>Record maintenance</button></form>"
+        )
+        return body
 
     def save_task(self, fields, user):
         title = fields.get("title", "").strip()
         if not title:
             raise ValueError("Task title is required.")
+        ident = self.positive_id(fields["id"], "Task") if fields.get("id") else None
+        existing = q("SELECT * FROM task WHERE id=?", (ident,)) if ident else []
+        if ident and not existing:
+            raise ValueError("Maintenance task was not found.")
+        category = fields.get("category", "").strip()
+        if category not in TASK_CATEGORIES and (category or not (existing and not existing[0]["category"])):
+            raise ValueError("Select a valid maintenance task category.")
+        notes = fields.get("notes", "").strip()
+        if category == "Other issue" and not notes:
+            raise ValueError("Add a note describing the other maintenance issue.")
         try:
             days = int(fields.get("every_days", ""))
             due = dt.date.fromisoformat(fields.get("next_due", ""))
@@ -1442,19 +2631,29 @@ class App(BaseHTTPRequestHandler):
         asset_text = asset[0]["name"] if asset else fields.get("asset", "").strip()
         if not asset_text:
             raise ValueError("Select an asset from the inventory.")
-        values = (title[:200], asset_text[:200], str(days), str(due), fields.get("owner", "")[:100], active, asset_id)
-        names = ("title", "asset", "every_days", "next_due", "owner", "active", "asset_id")
-        if fields.get("id"):
-            ident = self.positive_id(fields["id"], "Task")
-            existing = q("SELECT * FROM task WHERE id=?", (ident,))
-            if not existing:
-                raise ValueError("Maintenance task was not found.")
-            run("UPDATE task SET title=?,asset=?,every_days=?,next_due=?,owner=?,active=?,asset_id=? WHERE id=?", values + (ident,))
+        assignees, departments, locations = self.validate_maintenance_selections(fields, allow_inactive=True)
+        values = (
+            title[:200], asset_text[:200], str(days), str(due), fields.get("owner", "")[:100],
+            active, asset_id, category, notes[:2000],
+            json.dumps(assignees), json.dumps(departments), json.dumps(locations),
+        )
+        names = (
+            "title", "asset", "every_days", "next_due", "owner", "active", "asset_id",
+            "category", "notes", "assignees", "departments", "locations",
+        )
+        if ident:
+            run(
+                "UPDATE task SET title=?,asset=?,every_days=?,next_due=?,owner=?,active=?,asset_id=?,category=?,notes=?,"
+                "assignees=?,departments=?,locations=? "
+                "WHERE id=?",
+                values + (ident,),
+            )
             action = "update"
             details = {"changes": field_changes(existing[0], dict(zip(names, values)))}
         else:
             ident, _ = run(
-                "INSERT INTO task(title,asset,every_days,next_due,owner,active,asset_id) VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO task(title,asset,every_days,next_due,owner,active,asset_id,category,notes,"
+                "assignees,departments,locations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 values,
             )
             action = "create"
@@ -1462,12 +2661,59 @@ class App(BaseHTTPRequestHandler):
         add_audit(user["id"], user["username"], action, "task", ident, details)
         return self.redirect("/tasks?message=Maintenance+task+saved")
 
+    def create_maintenance_plan(self, fields, user):
+        task_id = self.positive_id(fields.get("task_id"), "Maintenance task")
+        tasks = q("SELECT id,title,active FROM task WHERE id=?", (task_id,))
+        if not tasks or tasks[0]["active"] != "Yes":
+            raise ValueError("Choose an active maintenance task.")
+        category = fields.get("category", "").strip()
+        if category not in TASK_CATEGORIES:
+            raise ValueError("Select a valid maintenance task category.")
+        try:
+            scheduled_for = dt.date.fromisoformat(fields.get("scheduled_for", ""))
+        except ValueError:
+            raise ValueError("Enter a valid planned maintenance date.") from None
+        assignees, departments, locations = self.validate_maintenance_selections(fields, allow_inactive=True)
+        if not departments:
+            raise ValueError("Select at least one department for the maintenance plan.")
+        notes = fields.get("notes", "").strip()
+        if category == "Other issue" and not notes:
+            raise ValueError("Add a note describing the other maintenance issue.")
+        if len(notes) > 2000:
+            raise ValueError("Plan notes must be 2000 characters or fewer.")
+        plan_id, _ = run(
+            "INSERT INTO maintenance_plans(task_id,category,scheduled_for,assignees,departments,locations,notes,status,created_by,created_at) "
+            "VALUES(?,?,?,?,?,?,?,'Planned',?,?)",
+            (
+                task_id, category, str(scheduled_for), json.dumps(assignees), json.dumps(departments),
+                json.dumps(locations), notes, user["id"], now_text(),
+            ),
+        )
+        add_audit(
+            user["id"], user["username"], "create", "maintenance-plan", plan_id,
+            {"task_id": task_id, "task": tasks[0]["title"], "category": category,
+             "scheduled_for": str(scheduled_for),
+             "departments": departments, "locations": locations, "assignees": assignees},
+        )
+        return self.redirect("/tasks?message=Maintenance+plan+scheduled")
+
     def complete_task(self, fields, user):
         task_id = self.positive_id(fields.get("id"), "Task")
         rows = q("SELECT * FROM task WHERE id=?", (task_id,))
         if not rows:
             raise ValueError("Maintenance task was not found.")
         task = rows[0]
+        plan = None
+        plan_id = None
+        extra_departments, extra_locations = (), ()
+        if fields.get("plan_id"):
+            plan_id = self.positive_id(fields.get("plan_id"), "Maintenance plan")
+            plans = q("SELECT * FROM maintenance_plans WHERE id=?", (plan_id,))
+            if not plans or plans[0]["task_id"] != task_id or plans[0]["status"] != "Planned":
+                raise ValueError("This maintenance plan is not available for logging.")
+            plan = plans[0]
+            extra_departments = stored_list(plan["departments"])
+            extra_locations = stored_list(plan["locations"])
         try:
             done = dt.date.fromisoformat(fields.get("done_on", ""))
             interval = int(task["every_days"])
@@ -1476,15 +2722,45 @@ class App(BaseHTTPRequestHandler):
         result = fields.get("result", "")
         if result not in ("Completed", "Issue found"):
             raise ValueError("Select a valid result.")
-        log_id, _ = run(
-            "INSERT INTO log(task_id,done_on,done_by,result,notes,created_by) VALUES(?,?,?,?,?,?)",
-            (task_id, str(done), fields.get("done_by", "")[:100], result, fields.get("notes", "")[:1000], user["id"]),
+        assignees, departments, locations = self.validate_maintenance_selections(
+            fields, allow_inactive=True, extra_departments=extra_departments,
+            extra_locations=extra_locations,
         )
-        run("UPDATE task SET next_due=? WHERE id=?", (str(done + dt.timedelta(days=interval)), task_id))
-        add_audit(user["id"], user["username"], "complete", "maintenance", log_id, {"task_id": task_id, "result": result})
+        with closing(connect()) as con, con:
+            cursor = con.execute(
+                "INSERT INTO log(task_id,done_on,done_by,result,notes,created_by,assignees,departments,locations,plan_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    task_id, str(done), fields.get("done_by", "")[:100], result,
+                    fields.get("notes", "")[:1000], user["id"], json.dumps(assignees),
+                    json.dumps(departments), json.dumps(locations), plan_id,
+                ),
+            )
+            log_id = cursor.lastrowid
+            con.execute(
+                "UPDATE task SET next_due=? WHERE id=?",
+                (str(done + dt.timedelta(days=interval)), task_id),
+            )
+            if plan_id:
+                con.execute(
+                    "UPDATE maintenance_plans SET status='Completed' WHERE id=? AND status='Planned'",
+                    (plan_id,),
+                )
+                if con.total_changes < 3:
+                    raise ValueError("This maintenance plan has already been completed.")
+        add_audit(
+            user["id"], user["username"], "complete", "maintenance", log_id,
+            {"task_id": task_id, "result": result, "plan_id": plan_id,
+             "assignees": assignees, "departments": departments, "locations": locations},
+        )
         return self.redirect("/tasks?message=Maintenance+completion+recorded")
 
     def request_form(self, user, kind):
+        body, title = self.request_form_markup(user, kind)
+        drawer = eco_drawer("request-editor", title, body, True)
+        return self.page(title, drawer, user)
+
+    def request_form_markup(self, user, kind):
         assets = option_rows(self.active_assets(user))
         if kind == "fault":
             body = form_start("/request/fault", user)
@@ -1506,7 +2782,7 @@ class App(BaseHTTPRequestHandler):
                 + "</div><button>Request pickup</button></form>"
             )
             title = "Request e-waste pickup"
-        return self.page(title, body, user)
+        return body, title
 
     def save_request(self, fields, user, kind):
         title = fields.get("title", "").strip()[:160]
@@ -1544,15 +2820,19 @@ class App(BaseHTTPRequestHandler):
         if user["role"] == "Department User":
             faults = q("SELECT * FROM fault_requests WHERE department=? ORDER BY created_at DESC", (user["department"],))
             pickups = q("SELECT * FROM pickup_requests WHERE department=? ORDER BY created_at DESC", (user["department"],))
-            links = (
-                "<div class='actions'><a class='button' href='/request/fault'>Report a fault</a>"
-                "<a class='button secondary' href='/request/pickup'>Request e-waste pickup</a></div>"
-            )
         else:
             faults = q("SELECT * FROM fault_requests ORDER BY created_at DESC")
             pickups = q("SELECT * FROM pickup_requests ORDER BY created_at DESC")
-            links = ""
-        return self.page("Requests", links + self.request_tables(user, faults, pickups), user)
+        links = eco_popover(
+            "request-create-options", "New Request",
+            "<a class='button' href='/request/fault'>Report a fault</a>"
+            "<a class='button secondary' href='/request/pickup'>Request e-waste pickup</a>",
+        )
+        return self.page(
+            "Requests",
+            "<div class='eco-page-actions'>" + links + "</div>" + self.request_tables(user, faults, pickups),
+            user,
+        )
 
     def request_tables(self, user, faults, pickups):
         fault_rows = []
@@ -1638,20 +2918,40 @@ class App(BaseHTTPRequestHandler):
         except ValueError as err:
             return self.fail(str(err), user, title="Reports")
         logs = q(
-            "SELECT l.done_on,t.title,t.asset,l.done_by,l.result,l.notes FROM log l "
+            "SELECT l.done_on,t.title,t.asset,l.done_by,l.assignees,l.departments,l.locations,l.result,l.notes FROM log l "
             "JOIN task t ON t.id=l.task_id WHERE l.done_on BETWEEN ? AND ? ORDER BY l.done_on DESC",
             (start, end),
         )
+        log_rows = [
+            [
+                e(row["done_on"]), e(row["title"]), e(row["asset"]), e(row["done_by"]),
+                e(self.display_user_ids(row["assignees"])), e(self.display_values(row["departments"])),
+                e(self.display_values(row["locations"])), e(row["result"]), e(row["notes"]),
+            ]
+            for row in logs
+        ]
         waste = q("SELECT * FROM ewaste WHERE entry_date BETWEEN ? AND ? ORDER BY entry_date DESC", (start, end))
-        body = (
+        filters = (
             "<form class='filters' method='get'>" + field("from", "From", "date", start, True)
             + field("to", "To", "date", end, True) + "<button>Show report</button></form>"
+        )
+        export_options = (
+            f"<a href='/export?type=maintenance&amp;from={e(start)}&amp;to={e(end)}'>Maintenance CSV</a>"
+            f"<a href='/export?type=ewaste&amp;from={e(start)}&amp;to={e(end)}'>E-waste CSV</a>"
+            "<button type='button' class='secondary' data-eco-print>Print / Save PDF</button>"
+        )
+        body = (
+            "<div class='eco-page-actions'>"
+            + eco_popover("report-period", "Report period", filters)
+            + eco_popover("report-export", "Export", export_options)
+            + "</div>"
             + "<p class='muted no-print'>For a print-friendly copy, use your browser's Print command.</p>"
             + f"<p class='muted'>Period: {e(start)} to {e(end)}</p>"
-            + f"<p><a href='/export?type=maintenance&amp;from={e(start)}&amp;to={e(end)}'>Download maintenance CSV</a></p>"
             + "<h2>Maintenance completions</h2>"
-            + table(["Date", "Task", "Asset", "Done by", "Result", "Notes"], [[e(c) for c in row] for row in logs])
-            + f"<p><a href='/export?type=ewaste&amp;from={e(start)}&amp;to={e(end)}'>Download e-waste CSV</a></p>"
+            + table(
+                ["Date", "Task", "Asset", "Lead", "Users", "Departments", "Locations", "Result", "Notes"],
+                log_rows,
+            )
             + "<h2>E-waste collected</h2>"
             + table(["Asset tag", "Item", "Department", "Status", "Approval", "Date"], [
                 [e(r["asset_tag"]), e(r["item"]), e(r["department"]), status_badge(r["status"]),
@@ -1675,17 +2975,22 @@ class App(BaseHTTPRequestHandler):
             filename = "ewaste.csv"
         else:
             rows = q(
-                "SELECT l.done_on,t.title,t.asset,l.done_by,l.result,l.notes FROM log l "
+                "SELECT l.done_on,t.title,t.asset,l.done_by,l.assignees,l.departments,l.locations,l.result,l.notes FROM log l "
                 "JOIN task t ON t.id=l.task_id WHERE l.done_on BETWEEN ? AND ? ORDER BY l.done_on",
                 (start, end),
             )
-            header = ["Date", "Task", "Asset", "Done by", "Result", "Notes"]
+            header = ["Date", "Task", "Asset", "Lead", "Users", "Departments", "Locations", "Result", "Notes"]
             filename = "maintenance.csv"
         out = io.StringIO(newline="")
         writer = csv.writer(out)
         writer.writerow(header)
         for row in rows:
-            writer.writerow(["'" + str(cell) if cell and str(cell)[0] in "=+-@" else cell for cell in row])
+            values = list(row)
+            if args.get("type") != "ewaste":
+                values[4] = self.display_user_ids(values[4])
+                values[5] = self.display_values(values[5])
+                values[6] = self.display_values(values[6])
+            writer.writerow(["'" + str(cell) if cell and str(cell)[0] in "=+-@" else cell for cell in values])
         return self.send(
             out.getvalue(), 200, "text/csv; charset=utf-8",
             (("Content-Disposition", f"attachment; filename={filename}"),),
@@ -1697,8 +3002,13 @@ class App(BaseHTTPRequestHandler):
         output = []
         for row in rows:
             choices = tuple(dict.fromkeys(departments + ([row["department"]] if row["department"] else [])))
+            edit_start = form_start("/admin/users", user).replace(
+                "<form ",
+                f"<form data-eco-confirm-deactivate='true' data-current-status='{e(row['status'])}' ",
+                1,
+            )
             edit = (
-                form_start("/admin/users", user) + f"<input type='hidden' name='id' value='{row['id']}'>"
+                edit_start + f"<input type='hidden' name='id' value='{row['id']}'>"
                 + field("full_name", "Name", value=row["full_name"], required=True)
                 + field("department", "Department", value=row["department"], choices=choices)
                 + field("role", "Role", value=row["role"], choices=ROLES)
@@ -1769,11 +3079,17 @@ class App(BaseHTTPRequestHandler):
 
     def settings_page(self, user):
         settings = {row["key"]: row["value"] for row in q("SELECT key,value FROM settings")}
-        body = (
+        settings_form = (
             form_start("/admin/settings", user)
             + field("organization", "Organization name", value=settings.get("organization", "GoodEarth EcoTechOps"), required=True)
             + field("departments", "Departments (one per line)", "textarea", settings.get("departments", "IT"), required=True)
-            + "<button>Save settings</button></form><p class='muted'>Departments configure the shared organization list; each account's department is assigned or confirmed during Admin approval.</p>"
+            + "<button>Save settings</button></form>"
+        )
+        body = (
+            "<div class='eco-page-actions'><button type='button' class='eco-drawer-trigger' "
+            "data-eco-open='settings-editor'>Edit settings</button></div>"
+            + eco_drawer("settings-editor", "Organization settings", settings_form)
+            + "<p class='muted'>Departments configure the shared organization list; each account's department is assigned or confirmed during Admin approval.</p>"
         )
         return self.page("Settings", body, user)
 
@@ -1805,8 +3121,12 @@ class App(BaseHTTPRequestHandler):
             [e(row["created_at"]), e(row["actor_name"]), e(row["action"]), e(row["entity"]), e(row["entity_id"]), e(row["details"])]
             for row in rows
         ]
-        body = "<form class='filters'><label>Search<input name='action' value='" + e(action) + "' placeholder='Actor, action, record'></label><button>Search</button></form>"
-        return self.page("Audit log", body + table(["When (UTC)", "Actor", "Action", "Record type", "Record ID", "Details"], output), user)
+        filters = "<form class='filters'><label>Search<input name='action' value='" + e(action) + "' placeholder='Actor, action, record'></label><button>Search</button></form>"
+        body = (
+            "<div class='eco-page-actions'>" + eco_popover("audit-filters", "Filters", filters) + "</div>"
+            + table(["When (UTC)", "Actor", "Action", "Record type", "Record ID", "Details"], output)
+        )
+        return self.page("Audit log", body, user)
 
     def backups_page(self, user):
         names = list_backups()
@@ -1815,7 +3135,16 @@ class App(BaseHTTPRequestHandler):
             for name in names
         ]
         body = (
-            form_start("/admin/backup", user) + "<button>Create SQLite backup now</button></form>"
+            "<div class='eco-page-actions'>"
+            + eco_popover(
+                "backup-actions", "Export / Actions",
+                form_start("/admin/backup", user).replace(
+                    "<form ", "<form data-eco-confirm='Create a new database backup now? ' ", 1
+                )
+                + "<button>Create SQLite backup now</button></form>"
+                + "<button type='button' class='secondary' data-eco-print>Print / Save PDF</button>",
+            )
+            + "</div>"
             + "<p>Backups contain the entire database, including account password hashes. Keep downloaded copies private.</p>"
             + table(["Backup", "Bytes", "Action"], rows)
         )
