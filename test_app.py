@@ -169,6 +169,114 @@ class ITOpsTests(unittest.TestCase):
         self.assertIn(f"<option value='{asset['id']}'>LT-UP-1 - Uploaded laptop</option>", ewaste_form)
         self.assertIn("<option value='other'>Other asset (manual entry)</option>", ewaste_form)
 
+    def test_asset_archive_is_reversible_and_retains_inventory_record(self):
+        self.add_user("engineer", "IT Engineer")
+        asset_id, _ = app.run(
+            "INSERT INTO assets(asset_tag,name,created_at,updated_at) VALUES(?,?,?,?)",
+            ("LT-ARCHIVE", "Archive test laptop", app.now_text(), app.now_text()),
+        )
+        csrf = self.tokens["engineer"][1]
+        status, _, inventory = self.request("/assets", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("Archive", inventory)
+
+        status, _, result = self.request(
+            "/asset/delete", "POST", "engineer",
+            {"csrf": csrf, "id": asset_id},
+        )
+        self.assertEqual(status, 303, result)
+        archived = app.q("SELECT archived_at FROM assets WHERE id=?", (asset_id,))[0]
+        self.assertTrue(archived["archived_at"])
+        self.assertEqual(app.q("SELECT COUNT(*) AS n FROM assets WHERE id=?", (asset_id,))[0]["n"], 1)
+        self.assertNotIn("LT-ARCHIVE", self.request("/assets", user="engineer")[2])
+        status, _, archived_page = self.request("/assets?record=archived", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("LT-ARCHIVE", archived_page)
+        self.assertIn("Restore", archived_page)
+        self.assertNotIn("LT-ARCHIVE", self.request("/request/fault", user="engineer")[2])
+
+        status, _, result = self.request(
+            "/asset/archive", "POST", "engineer",
+            {"csrf": csrf, "id": asset_id, "action": "restore"},
+        )
+        self.assertEqual(status, 303, result)
+        self.assertEqual(app.q("SELECT archived_at FROM assets WHERE id=?", (asset_id,))[0]["archived_at"], "")
+        self.assertIn("LT-ARCHIVE", self.request("/assets", user="engineer")[2])
+
+    def test_settings_department_list_supports_dynamic_add_and_remove(self):
+        self.add_user("admin", "Admin")
+        status, _, page = self.request("/admin/settings", user="admin")
+        self.assertEqual(status, 200)
+        self.assertIn("data-editable-list", page)
+        self.assertIn("data-editable-add", page)
+        self.assertIn("data-editable-remove", page)
+        self.assertIn("name='departments[]'", page)
+
+        fields = {
+            "csrf": self.tokens["admin"][1], "organization": "GoodEarth",
+            "departments[]": ["IT", "Finance"],
+        }
+        status, _, result = self.request("/admin/settings", "POST", "admin", fields)
+        self.assertEqual(status, 303, result)
+        self.assertEqual(app.App.departments(), ("IT", "Finance"))
+
+        fields["departments[]"] = ["IT"]
+        status, _, result = self.request("/admin/settings", "POST", "admin", fields)
+        self.assertEqual(status, 303, result)
+        self.assertEqual(app.App.departments(), ("IT",))
+
+    def test_admin_can_add_disable_and_reactivate_user_accounts(self):
+        self.add_user("admin", "Admin")
+        pending_id = self.add_user("pending", "Department User", status="Pending")
+        csrf = self.tokens["admin"][1]
+        status, _, page = self.request("/admin/users", user="admin")
+        self.assertEqual(status, 200)
+        self.assertIn("data-eco-open='user-create-editor'", page)
+        self.assertIn("+ Add User", page)
+        self.assertIn("Dismiss request", page)
+        status, _, result = self.request(
+            "/admin/users", "POST", "admin",
+            {
+                "csrf": csrf, "id": pending_id, "full_name": "Pending",
+                "department": "IT", "role": "Department User", "status": "Disabled",
+            },
+        )
+        self.assertEqual(status, 303, result)
+        self.assertEqual(app.q("SELECT status FROM users WHERE id=?", (pending_id,))[0]["status"], "Disabled")
+
+        status, _, created = self.request(
+            "/admin/user-create", "POST", "admin",
+            {
+                "csrf": csrf, "username": "new.operator", "full_name": "New Operator",
+                "department": "IT", "role": "Department User", "status": "Active",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("temporary password", created)
+        account = app.q("SELECT * FROM users WHERE username='new.operator'")[0]
+        self.assertEqual((account["status"], account["must_change_password"]), ("Active", 1))
+        self.assertNotIn(account["password_hash"], created)
+
+        status, _, disabled = self.request(
+            "/admin/users", "POST", "admin",
+            {
+                "csrf": csrf, "id": account["id"], "full_name": account["full_name"],
+                "department": account["department"], "role": account["role"], "status": "Disabled",
+            },
+        )
+        self.assertEqual(status, 303, disabled)
+        self.assertEqual(app.q("SELECT status FROM users WHERE id=?", (account["id"],))[0]["status"], "Disabled")
+
+        status, _, reactivated = self.request(
+            "/admin/users", "POST", "admin",
+            {
+                "csrf": csrf, "id": account["id"], "full_name": account["full_name"],
+                "department": account["department"], "role": account["role"], "status": "Active",
+            },
+        )
+        self.assertEqual(status, 303, reactivated)
+        self.assertEqual(app.q("SELECT status FROM users WHERE id=?", (account["id"],))[0]["status"], "Active")
+
     def test_manual_asset_can_be_submitted_for_disposal_without_inventory_record(self):
         self.add_user("engineer", "IT Engineer")
         status, _, form = self.request("/ewaste/new", user="engineer")
@@ -482,6 +590,52 @@ class ITOpsTests(unittest.TestCase):
         self.assertEqual(app.stored_list(logged["locations"]), ["HQ", "Warehouse"])
         self.assertEqual(app.q("SELECT status FROM maintenance_plans WHERE id=?", (plan["id"],))[0]["status"], "Completed")
 
+        status, _, result = self.request("/maintenance/plan", "POST", "engineer", plan_fields)
+        self.assertEqual(status, 303, result)
+        cancellable = app.q("SELECT * FROM maintenance_plans WHERE status='Planned'")[0]
+        status, _, result = self.request(
+            "/task/archive", "POST", "engineer",
+            {"csrf": csrf, "id": task["id"], "action": "archive"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("Cancel planned work", result)
+
+        status, _, result = self.request(
+            "/maintenance/plan/cancel", "POST", "engineer",
+            {"csrf": csrf, "id": cancellable["id"], "action": "cancel"},
+        )
+        self.assertEqual(status, 303, result)
+        self.assertEqual(
+            app.q("SELECT status FROM maintenance_plans WHERE id=?", (cancellable["id"],))[0]["status"],
+            "Cancelled",
+        )
+        status, _, result = self.request(
+            "/maintenance/plan/cancel", "POST", "engineer",
+            {"csrf": csrf, "id": cancellable["id"], "action": "restore"},
+        )
+        self.assertEqual(status, 303, result)
+        status, _, result = self.request(
+            "/maintenance/plan/cancel", "POST", "engineer",
+            {"csrf": csrf, "id": cancellable["id"], "action": "cancel"},
+        )
+        self.assertEqual(status, 303, result)
+
+        status, _, result = self.request(
+            "/task/archive", "POST", "engineer",
+            {"csrf": csrf, "id": task["id"], "action": "archive"},
+        )
+        self.assertEqual(status, 303, result)
+        self.assertTrue(app.q("SELECT archived_at FROM task WHERE id=?", (task["id"],))[0]["archived_at"])
+        archived_tasks = self.request("/tasks?record=archived", user="engineer")[2]
+        self.assertIn("Quarterly inspection", archived_tasks)
+        self.assertIn("Restore", archived_tasks)
+        status, _, result = self.request(
+            "/task/archive", "POST", "engineer",
+            {"csrf": csrf, "id": task["id"], "action": "restore"},
+        )
+        self.assertEqual(status, 303, result)
+        self.assertEqual(app.q("SELECT archived_at FROM task WHERE id=?", (task["id"],))[0]["archived_at"], "")
+
         start = str(app.dt.date.today().replace(day=1))
         end = str(app.dt.date.today())
         status, headers, csv_report = self.request(
@@ -633,6 +787,34 @@ class ITOpsTests(unittest.TestCase):
     def test_default_organization_name_is_goodearth(self):
         organization = app.q("SELECT value FROM settings WHERE key='organization'")[0]["value"]
         self.assertEqual(organization, "GoodEarth EcoTechOps")
+
+    def test_closed_requests_are_soft_removed_and_can_be_reopened(self):
+        self.add_user("engineer", "IT Engineer")
+        csrf = self.tokens["engineer"][1]
+        status, _, result = self.request(
+            "/request/fault", "POST", "engineer",
+            {"csrf": csrf, "title": "Printer offline", "description": "Printer will not connect."},
+        )
+        self.assertEqual(status, 303, result)
+        request_id = app.q("SELECT id FROM fault_requests")[0]["id"]
+        self.assertIn("Printer offline", self.request("/requests", user="engineer")[2])
+
+        status, _, result = self.request(
+            "/request/update", "POST", "engineer",
+            {"csrf": csrf, "kind": "fault", "id": request_id, "status": "Closed"},
+        )
+        self.assertEqual(status, 303, result)
+        self.assertNotIn("Printer offline", self.request("/requests", user="engineer")[2])
+        status, _, closed = self.request("/requests?record=closed", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("Printer offline", closed)
+
+        status, _, result = self.request(
+            "/request/update", "POST", "engineer",
+            {"csrf": csrf, "kind": "fault", "id": request_id, "status": "Open"},
+        )
+        self.assertEqual(status, 303, result)
+        self.assertIn("Printer offline", self.request("/requests", user="engineer")[2])
 
     def test_server_enforces_roles_and_department_scope(self):
         self.add_user("finance", "Department User", "Finance")

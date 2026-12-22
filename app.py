@@ -248,7 +248,9 @@ def setup():
             "condition", "cost", "purchase_date",
         ):
             ensure_column(con, "assets", column, "TEXT NOT NULL DEFAULT ''")
+        ensure_column(con, "assets", "archived_at", "TEXT NOT NULL DEFAULT ''")
         ensure_column(con, "task", "asset_id", "INTEGER")
+        ensure_column(con, "task", "archived_at", "TEXT NOT NULL DEFAULT ''")
         ensure_column(con, "task", "category", "TEXT NOT NULL DEFAULT ''")
         ensure_column(con, "task", "notes", "TEXT NOT NULL DEFAULT ''")
         ensure_column(con, "task", "assignees", "TEXT NOT NULL DEFAULT '[]'")
@@ -418,6 +420,25 @@ def checkbox_group(name, label, choices, selected=()):
     )
 
 
+def editable_list(name, label, values):
+    rows = "".join(
+        "<div class='editable-list-row'><label>"
+        + e(label)
+        + f"<input name='{e(name)}[]' value='{e(value)}' maxlength='100' required></label>"
+        + "<button type='button' class='secondary' data-editable-remove>Remove</button></div>"
+        for value in values
+    )
+    return (
+        f"<fieldset class='editable-list' data-editable-list><legend>{e(label)} list</legend>"
+        f"<div data-editable-items>{rows}</div>"
+        f"<template data-editable-template><div class='editable-list-row'><label>"
+        f"{e(label)}<input name='{e(name)}[]' maxlength='100' required></label>"
+        "<button type='button' class='secondary' data-editable-remove>Remove</button></div></template>"
+        f"<button type='button' class='secondary' data-editable-add>Add {e(label.lower())}</button>"
+        "</fieldset>"
+    )
+
+
 def stored_list(value):
     try:
         decoded = json.loads(value or "[]")
@@ -559,8 +580,14 @@ dialog.eco-drawer::backdrop,dialog.eco-modal::backdrop{background:rgba(3,10,8,.6
 .multi-select-options label{display:flex;align-items:flex-start;gap:8px;padding:5px 3px;font-weight:500}
 .multi-select-options input[type=checkbox]{display:inline-block;flex:none;width:auto;margin:4px 0 0;accent-color:var(--eco-accent)}
 .eco-drawer-content .multi-select-options{position:static;max-height:180px;border-top:1px solid var(--eco-border);border-radius:0 0 8px 8px}
+.editable-list{display:grid;gap:10px;margin:0;padding:12px;border:1px solid var(--eco-border);border-radius:8px}
+.editable-list legend{padding:0 5px;font-weight:700}
+.editable-list>div{display:grid;gap:10px}
+.editable-list-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:10px}
+.editable-list-row label{margin:0}
 @media (hover:hover){.multi-select summary:hover{border-color:var(--eco-accent);background:var(--select-hover)}.multi-select-options label:hover{background:rgba(92,214,192,.08)}}
 @media print{.multi-select{display:none!important}}
+.editable-list{break-inside:avoid}
 .manual-asset-details{grid-column:1/-1;padding:12px;border:1px solid var(--eco-border);border-radius:8px}
 .manual-asset-details>summary{font-weight:700;cursor:pointer}
 .manual-asset-details[open]>summary{margin-bottom:10px;color:var(--eco-accent)}
@@ -999,6 +1026,12 @@ ECO_POPOUT_JS = """
       if (form.dataset.currentStatus !== 'Active' || status?.value !== 'Disabled') return;
       message = 'Disable this active user account? The user will be signed out.';
     }
+    if (form.dataset.ecoConfirmRequestClose === 'true') {
+      const status = form.querySelector('[name=status]');
+      if (status?.value === 'Closed' && form.dataset.currentStatus !== 'Closed') {
+        message = 'Close this request? It will remain in history and can be reopened.';
+      }
+    }
     if (form.dataset.ecoApproval === 'true' && event.submitter?.name === 'decision') {
       message = `${event.submitter.value} this disposal request?`;
     }
@@ -1043,6 +1076,25 @@ ECO_POPOUT_JS = """
       }
     });
     updateSummary();
+  });
+  document.querySelectorAll('[data-editable-list]').forEach((list) => {
+    const items = list.querySelector('[data-editable-items]');
+    const template = list.querySelector('[data-editable-template]');
+    if (!items || !template) return;
+    list.addEventListener('click', (event) => {
+      const addButton = event.target.closest('[data-editable-add]');
+      if (addButton) {
+        const row = template.content.firstElementChild.cloneNode(true);
+        items.append(row);
+        row.querySelector('input')?.focus();
+        return;
+      }
+      const removeButton = event.target.closest('[data-editable-remove]');
+      if (removeButton) {
+        const row = removeButton.closest('.editable-list-row');
+        row?.remove();
+      }
+    });
   });
   document.querySelectorAll('[data-manual-asset-select]').forEach((select) => {
     const details = select.form?.querySelector('[data-manual-asset-fields]');
@@ -1286,13 +1338,13 @@ class App(BaseHTTPRequestHandler):
             return ("Admin", "IT Engineer", "Manager") if method == "GET" else ("Admin", "IT Engineer")
         if path in ("/", "/password", "/logout", "/theme"):
             return ()
-        if path in ("/assets", "/asset/save", "/asset/delete", "/assets/import", "/assets/import-template.csv"):
+        if path in ("/assets", "/asset/save", "/asset/delete", "/asset/archive", "/assets/import", "/assets/import-template.csv"):
             return ("Admin", "IT Engineer")
         if path in ("/ewaste/new", "/ewaste/save", "/ewaste/transition"):
             return ("Admin", "IT Engineer")
         if path in ("/ewaste/approve",):
             return ("Admin", "Manager")
-        if path in ("/tasks", "/task/save", "/done", "/maintenance/plan"):
+        if path in ("/tasks", "/task/save", "/task/archive", "/done", "/maintenance/plan", "/maintenance/plan/cancel"):
             return ("Admin", "IT Engineer")
         if path in ("/report", "/export"):
             return ("Admin", "IT Engineer", "Manager")
@@ -1347,7 +1399,7 @@ class App(BaseHTTPRequestHandler):
         if path == "/export":
             return self.export_report(user, args)
         if path == "/requests":
-            return self.requests_page(user)
+            return self.requests_page(user, args)
         if path == "/request/fault":
             return self.request_form(user, "fault")
         if path == "/request/pickup":
@@ -1516,19 +1568,8 @@ class App(BaseHTTPRequestHandler):
             return self.save_asset(fields, files, user)
         if path == "/assets/import":
             return self.import_assets(files.get("inventory_file"), user)
-        if path == "/asset/delete":
-            asset_id = self.positive_id(fields.get("id"), "Asset")
-            linked = q("SELECT id FROM ewaste WHERE asset_id=? UNION SELECT id FROM task WHERE asset_id=? LIMIT 1", (asset_id, asset_id))
-            if linked:
-                raise ValueError("Assets linked to e-waste or maintenance history cannot be deleted. Change their status instead.")
-            asset = q("SELECT attachment_file FROM assets WHERE id=?", (asset_id,))
-            run("DELETE FROM assets WHERE id=?", (asset_id,))
-            if asset and asset[0]["attachment_file"]:
-                path = os.path.join(DATA, "asset-files", asset[0]["attachment_file"])
-                if os.path.isfile(path):
-                    os.remove(path)
-            add_audit(user["id"], user["username"], "delete", "asset", asset_id, {})
-            return self.redirect("/assets?message=Asset+deleted")
+        if path in ("/asset/delete", "/asset/archive"):
+            return self.archive_asset(fields, user, "archive" if path == "/asset/delete" else "")
         if path == "/ewaste/save":
             return self.save_ewaste(fields, files, user)
         if path == "/ewaste/transition":
@@ -1537,10 +1578,14 @@ class App(BaseHTTPRequestHandler):
             return self.decide_ewaste(fields, user)
         if path == "/task/save":
             return self.save_task(fields, user)
+        if path == "/task/archive":
+            return self.archive_task(fields, user)
         if path == "/done":
             return self.complete_task(fields, user)
         if path == "/maintenance/plan":
             return self.create_maintenance_plan(fields, user)
+        if path == "/maintenance/plan/cancel":
+            return self.cancel_maintenance_plan(fields, user)
         if path == "/request/fault":
             return self.save_request(fields, user, "fault")
         if path == "/request/pickup":
@@ -1551,6 +1596,8 @@ class App(BaseHTTPRequestHandler):
             return self.convert_pickup(fields, user)
         if path == "/admin/users":
             return self.update_user(fields, user)
+        if path == "/admin/user-create":
+            return self.create_user(fields, user)
         if path == "/admin/user-reset":
             return self.reset_user_password(fields, user)
         if path == "/admin/settings":
@@ -1573,8 +1620,11 @@ class App(BaseHTTPRequestHandler):
 
     def active_assets(self, user=None):
         if user and user["role"] == "Department User":
-            return q("SELECT id,asset_tag,name FROM assets WHERE department=? ORDER BY asset_tag", (user["department"],))
-        return q("SELECT id,asset_tag,name FROM assets ORDER BY asset_tag")
+            return q(
+                "SELECT id,asset_tag,name FROM assets WHERE department=? AND COALESCE(archived_at,'')='' ORDER BY asset_tag",
+                (user["department"],),
+            )
+        return q("SELECT id,asset_tag,name FROM assets WHERE COALESCE(archived_at,'')='' ORDER BY asset_tag")
 
     @staticmethod
     def departments():
@@ -1697,7 +1747,11 @@ class App(BaseHTTPRequestHandler):
             )
             return self.page("Department dashboard", body, user)
 
-        due = q("SELECT * FROM task WHERE active='Yes' AND next_due<=? ORDER BY next_due", (str(dt.date.today() + dt.timedelta(days=7)),))
+        due = q(
+            "SELECT * FROM task WHERE active='Yes' AND COALESCE(archived_at,'')='' "
+            "AND next_due<=? ORDER BY next_due",
+            (str(dt.date.today() + dt.timedelta(days=7)),),
+        )
         pending = q("SELECT * FROM ewaste WHERE status!='Disposed' ORDER BY entry_date")
         approvals = q("SELECT * FROM ewaste WHERE approval_status='Pending' ORDER BY entry_date")
         open_faults = q("SELECT COUNT(*) AS n FROM fault_requests WHERE status='Open'")[0]["n"]
@@ -1733,10 +1787,19 @@ class App(BaseHTTPRequestHandler):
         return self.page("Dashboard", body, user)
 
     def assets_page(self, user, args):
+        record_state = args.get("record", "active")
+        if record_state not in ("active", "archived", "all"):
+            return self.fail("Choose active, archived, or all inventory records.", user, title="Asset inventory")
         rows = q(
             "SELECT * FROM assets WHERE (?='' OR asset_tag LIKE ? OR name LIKE ? OR serial LIKE ? "
-            "OR department LIKE ?) AND (?='' OR status=?) ORDER BY asset_tag",
-            (args.get("q", ""), *(f"%{args.get('q','')}%" for _ in range(4)), args.get("status", ""), args.get("status", "")),
+            "OR department LIKE ?) AND (?='' OR status=?) AND "
+            "(?='all' OR (?='archived' AND COALESCE(archived_at,'')!='') "
+            "OR (?='active' AND COALESCE(archived_at,'')='')) ORDER BY asset_tag",
+            (
+                args.get("q", ""), *(f"%{args.get('q','')}%" for _ in range(4)),
+                args.get("status", ""), args.get("status", ""),
+                record_state, record_state, record_state,
+            ),
         )
         edit = None
         if args.get("id"):
@@ -1757,6 +1820,10 @@ class App(BaseHTTPRequestHandler):
             "<form class='filters' method='get'><label>Search<input name='q' value='" + e(args.get("q", ""))
             + "' placeholder='Tag, name, serial, department'></label>"
             + field("status", "Status", value=args.get("status", ""), choices=("",) + ASSET_STATUSES)
+            + field(
+                "record", "Inventory records", value=record_state,
+                choices=(("active", "Active"), ("archived", "Archived"), ("all", "All")),
+            )
             + "<button>Filter</button></form>"
         )
         body = (
@@ -1767,7 +1834,7 @@ class App(BaseHTTPRequestHandler):
             + "<button>Import assets</button></form></section>"
             + action + drawer
             + "<div class='eco-page-actions'>" + eco_popover("asset-filters", "Filters", filters) + "</div>"
-            + "<h2>Inventory</h2>" + self.asset_table(rows)
+            + "<h2>Inventory</h2>" + self.asset_table(rows, user)
         )
         if edit:
             asset_id = edit["id"]
@@ -1993,14 +2060,28 @@ class App(BaseHTTPRequestHandler):
         )
         return body
 
-    def asset_table(self, rows):
+    def asset_table(self, rows, user):
         out = []
         for row in rows:
+            archived = bool(row["archived_at"])
+            action = (
+                form_start("/asset/archive", user)
+                + f"<input type='hidden' name='id' value='{row['id']}'>"
+                + f"<input type='hidden' name='action' value='{'restore' if archived else 'archive'}'>"
+                + (
+                    "<button class='secondary' data-eco-confirm='Restore this asset to active inventory?'>Restore</button>"
+                    if archived else
+                    "<button class='danger' data-eco-confirm='Archive this asset? Its inventory and history will be retained.'>Archive</button>"
+                )
+                + "</form>"
+            )
             out.append([
-                f"<a href='/assets?id={row['id']}'>{e(row['asset_tag'])}</a>", e(row["name"]), e(row["category"]),
-                e(row["department"]), e(row["location"]), status_badge(row["status"]),
+                f"<a href='/assets?id={row['id']}{'&amp;record=archived' if archived else ''}'>{e(row['asset_tag'])}</a>",
+                e(row["name"]), e(row["category"]),
+                e(row["department"]), e(row["location"]),
+                status_badge("Archived") if archived else status_badge(row["status"]), action,
             ])
-        return table(["Tag", "Asset", "Category", "Department", "Location", "Status"], out)
+        return table(["Tag", "Asset", "Category", "Department", "Location", "Status", "Action"], out)
 
     def save_asset(self, fields, files, user):
         tag, name = fields.get("asset_tag", "").strip(), fields.get("name", "").strip()
@@ -2071,6 +2152,28 @@ class App(BaseHTTPRequestHandler):
             details["attachment_uploaded"] = True
         add_audit(user["id"], user["username"], action, "asset", asset_id, details)
         return self.redirect("/assets?message=Asset+saved")
+
+    def archive_asset(self, fields, user, default_action=""):
+        asset_id = self.positive_id(fields.get("id"), "Asset")
+        action = default_action or fields.get("action", "")
+        if action not in ("archive", "restore"):
+            raise ValueError("Choose whether to archive or restore this asset.")
+        rows = q("SELECT archived_at FROM assets WHERE id=?", (asset_id,))
+        if not rows:
+            raise ValueError("Asset was not found.")
+        archived = bool(rows[0]["archived_at"])
+        if action == "archive" and archived:
+            raise ValueError("This asset is already archived.")
+        if action == "restore" and not archived:
+            raise ValueError("This asset is already active.")
+        archived_at = now_text() if action == "archive" else ""
+        run("UPDATE assets SET archived_at=?,updated_at=? WHERE id=?", (archived_at, now_text(), asset_id))
+        add_audit(
+            user["id"], user["username"], action, "asset", asset_id,
+            {"archived_at": archived_at},
+        )
+        message = "Asset+archived" if action == "archive" else "Asset+restored"
+        return self.redirect(f"/assets?message={message}")
 
     def save_asset_file(self, uploaded):
         original, data, _content_type = uploaded
@@ -2397,6 +2500,9 @@ class App(BaseHTTPRequestHandler):
         return table(["Asset", "Item", "Department", "Status", "Approval", "Collected", "Action"], output)
 
     def tasks_page(self, user, args):
+        record_state = args.get("record", "active")
+        if record_state not in ("active", "archived", "all"):
+            return self.fail("Choose active, archived, or all maintenance tasks.", user, title="Scheduled maintenance")
         assets = self.active_assets(user)
         assignee_choices = self.maintenance_user_choices(active_only=False)
         department_choices = [(value, value) for value in self.maintenance_departments()]
@@ -2405,6 +2511,9 @@ class App(BaseHTTPRequestHandler):
         if args.get("id"):
             found = q("SELECT * FROM task WHERE id=?", (args["id"],))
             edit = found[0] if found else None
+            if edit and edit["asset_id"] and not any(row["id"] == edit["asset_id"] for row in assets):
+                linked = q("SELECT id,asset_tag,name FROM assets WHERE id=?", (edit["asset_id"],))
+                assets.extend(linked)
         form = form_start("/task/save", user)
         if edit:
             form += f"<input type='hidden' name='id' value='{edit['id']}'>"
@@ -2457,7 +2566,10 @@ class App(BaseHTTPRequestHandler):
             )
             + "</div>"
         )
-        plan_tasks = q("SELECT id,title,asset,next_due FROM task WHERE active='Yes' ORDER BY title")
+        plan_tasks = q(
+            "SELECT id,title,asset,next_due FROM task "
+            "WHERE active='Yes' AND COALESCE(archived_at,'')='' ORDER BY title"
+        )
         plan_task_choices = [("", "Choose a maintenance task...")] + [
             (str(row["id"]), f"{row['title']} - {row['asset']} (due {row['next_due']})")
             for row in plan_tasks
@@ -2487,14 +2599,21 @@ class App(BaseHTTPRequestHandler):
         rows = q(
             "SELECT t.*,a.asset_tag AS linked_tag,a.name AS linked_name FROM task t "
             "LEFT JOIN assets a ON a.id=t.asset_id WHERE (?='' OR t.title LIKE ? OR t.asset LIKE ? OR a.name LIKE ?) "
-            "AND (?='' OR t.active=?) AND (?=0 OR t.next_due<=?) ORDER BY t.next_due",
+            "AND (?='' OR t.active=?) AND (?=0 OR t.next_due<=?) AND "
+            "(?='all' OR (?='archived' AND COALESCE(t.archived_at,'')!='') "
+            "OR (?='active' AND COALESCE(t.archived_at,'')='')) ORDER BY t.next_due",
             (args.get("q", ""), *(f"%{args.get('q','')}%" for _ in range(3)),
              args.get("active", ""), args.get("active", ""),
-             1 if args.get("overdue") == "1" else 0, str(dt.date.today())),
+             1 if args.get("overdue") == "1" else 0, str(dt.date.today()),
+             record_state, record_state, record_state),
         )
         filters = (
             "<form class='filters' method='get'><label>Search<input name='q' value='" + e(args.get("q", "")) + "'></label>"
             + field("active", "Active", value=args.get("active", ""), choices=("", "Yes", "No"))
+            + field(
+                "record", "Maintenance records", value=record_state,
+                choices=(("active", "Active"), ("archived", "Archived"), ("all", "All")),
+            )
             + "<label><input type='checkbox' name='overdue' value='1'" + (" checked" if args.get("overdue") == "1" else "") + "> Overdue only</label>"
             + "<button>Filter</button></form>"
         )
@@ -2507,15 +2626,28 @@ class App(BaseHTTPRequestHandler):
             + "<button>Download maintenance log CSV</button></form>"
         )
         plans = q(
-            "SELECT p.*,t.title AS task_title,t.asset AS asset_name FROM maintenance_plans p "
+            "SELECT p.*,t.title AS task_title,t.asset AS asset_name,t.active AS task_active,"
+            "t.archived_at AS task_archived_at FROM maintenance_plans p "
             "JOIN task t ON t.id=p.task_id ORDER BY CASE p.status WHEN 'Planned' THEN 0 ELSE 1 END,p.scheduled_for"
         )
         plan_rows = []
         for plan in plans:
-            action = (
-                f"<a href='/tasks?plan={plan['id']}'>Log maintenance</a>"
-                if plan["status"] == "Planned" else e(plan["status"])
-            )
+            action = e(plan["status"])
+            if plan["status"] == "Planned":
+                action = (
+                    f"<a href='/tasks?plan={plan['id']}'>Log maintenance</a>"
+                    + form_start("/maintenance/plan/cancel", user)
+                    + f"<input type='hidden' name='id' value='{plan['id']}'>"
+                    + "<input type='hidden' name='action' value='cancel'>"
+                    + "<button class='danger' data-eco-confirm='Cancel this maintenance plan? The plan will remain in history.'>Cancel plan</button></form>"
+                )
+            elif plan["status"] == "Cancelled" and plan["task_active"] == "Yes" and not plan["task_archived_at"]:
+                action = (
+                    form_start("/maintenance/plan/cancel", user)
+                    + f"<input type='hidden' name='id' value='{plan['id']}'>"
+                    + "<input type='hidden' name='action' value='restore'>"
+                    + "<button class='secondary' data-eco-confirm='Restore this cancelled maintenance plan?'>Restore plan</button></form>"
+                )
             plan_rows.append([
                 e(plan["scheduled_for"]), e(plan["task_title"]), e(plan["category"]), e(plan["asset_name"]),
                 e(self.display_values(plan["departments"])),
@@ -2542,6 +2674,8 @@ class App(BaseHTTPRequestHandler):
                     self.maintenance_log_form(user, plan, plan),
                     True,
                 )
+            elif plan["plan_status"] == "Cancelled":
+                plan_log_drawer = "<p class='notice'>This maintenance plan was cancelled and cannot be logged.</p>"
             else:
                 plan_log_drawer = "<p class='notice'>This maintenance plan has already been completed.</p>"
         body = (
@@ -2572,12 +2706,26 @@ class App(BaseHTTPRequestHandler):
             except ValueError:
                 display = e(due)
             asset = row["linked_tag"] if "linked_tag" in row.keys() else row["asset"]
-            task_action = f"<a href='/tasks?id={row['id']}'>Edit</a>" if user["role"] in ("Admin", "IT Engineer") else ""
+            archived = bool(row["archived_at"])
+            task_action = ""
+            if user["role"] in ("Admin", "IT Engineer"):
+                task_action = (
+                    f"<a href='/tasks?id={row['id']}{'&amp;record=archived' if archived else ''}'>Edit</a>"
+                    + form_start("/task/archive", user)
+                    + f"<input type='hidden' name='id' value='{row['id']}'>"
+                    + f"<input type='hidden' name='action' value='{'restore' if archived else 'archive'}'>"
+                    + (
+                        "<button class='secondary' data-eco-confirm='Restore this maintenance task?'>Restore</button>"
+                        if archived else
+                        "<button class='danger' data-eco-confirm='Archive this task? Its completion history will be retained.'>Archive</button>"
+                    )
+                    + "</form>"
+                )
             done = ""
-            if row["active"] == "Yes" and user["role"] in ("Admin", "IT Engineer"):
+            if row["active"] == "Yes" and not archived and user["role"] in ("Admin", "IT Engineer"):
                 done = self.maintenance_log_form(user, row)
             output.append([
-                e(row["category"]), e(row["title"]), e(row["notes"]), e(asset),
+                e(row["category"]), e(row["title"]) + (f" {status_badge('Archived')}" if archived else ""), e(row["notes"]), e(asset),
                 e(row["every_days"]) + " d", display, e(row["owner"]),
                 e(self.display_user_ids(row["assignees"])),
                 e(self.display_values(row["departments"])),
@@ -2585,7 +2733,7 @@ class App(BaseHTTPRequestHandler):
             ])
         return table([
             "Category", "Task", "Notes", "Asset", "Repeats", "Next due", "Owner",
-            "Assigned users", "Departments", "Locations", "Edit", "Record completion",
+            "Assigned users", "Departments", "Locations", "Actions", "Record completion",
         ], output)
 
     def maintenance_log_form(self, user, task, plan=None):
@@ -2654,6 +2802,10 @@ class App(BaseHTTPRequestHandler):
         asset = q("SELECT * FROM assets WHERE id=?", (asset_id,)) if asset_id else []
         if asset_id and not asset:
             raise ValueError("Select an asset that exists in the inventory.")
+        if asset_id and asset[0]["archived_at"] and (
+            not existing or existing[0]["asset_id"] != asset_id
+        ):
+            raise ValueError("Archived assets cannot be linked to a new maintenance task.")
         asset_text = asset[0]["name"] if asset else fields.get("asset", "").strip()
         if not asset_text:
             raise ValueError("Select an asset from the inventory.")
@@ -2687,10 +2839,37 @@ class App(BaseHTTPRequestHandler):
         add_audit(user["id"], user["username"], action, "task", ident, details)
         return self.redirect("/tasks?message=Maintenance+task+saved")
 
+    def archive_task(self, fields, user):
+        task_id = self.positive_id(fields.get("id"), "Maintenance task")
+        action = fields.get("action", "")
+        if action not in ("archive", "restore"):
+            raise ValueError("Choose whether to archive or restore this task.")
+        rows = q("SELECT archived_at FROM task WHERE id=?", (task_id,))
+        if not rows:
+            raise ValueError("Maintenance task was not found.")
+        archived = bool(rows[0]["archived_at"])
+        if action == "archive" and archived:
+            raise ValueError("This maintenance task is already archived.")
+        if action == "restore" and not archived:
+            raise ValueError("This maintenance task is already active.")
+        if action == "archive" and q(
+            "SELECT id FROM maintenance_plans WHERE task_id=? AND status='Planned' LIMIT 1",
+            (task_id,),
+        ):
+            raise ValueError("Cancel planned work before archiving this maintenance task.")
+        archived_at = now_text() if action == "archive" else ""
+        run("UPDATE task SET archived_at=? WHERE id=?", (archived_at, task_id))
+        add_audit(
+            user["id"], user["username"], action, "maintenance-task", task_id,
+            {"archived_at": archived_at},
+        )
+        message = "Maintenance+task+archived" if action == "archive" else "Maintenance+task+restored"
+        return self.redirect(f"/tasks?message={message}")
+
     def create_maintenance_plan(self, fields, user):
         task_id = self.positive_id(fields.get("task_id"), "Maintenance task")
-        tasks = q("SELECT id,title,active FROM task WHERE id=?", (task_id,))
-        if not tasks or tasks[0]["active"] != "Yes":
+        tasks = q("SELECT id,title,active,archived_at FROM task WHERE id=?", (task_id,))
+        if not tasks or tasks[0]["active"] != "Yes" or tasks[0]["archived_at"]:
             raise ValueError("Choose an active maintenance task.")
         category = fields.get("category", "").strip()
         if category not in TASK_CATEGORIES:
@@ -2723,12 +2902,43 @@ class App(BaseHTTPRequestHandler):
         )
         return self.redirect("/tasks?message=Maintenance+plan+scheduled")
 
+    def cancel_maintenance_plan(self, fields, user):
+        plan_id = self.positive_id(fields.get("id"), "Maintenance plan")
+        action = fields.get("action", "cancel")
+        if action not in ("cancel", "restore"):
+            raise ValueError("Choose whether to cancel or restore this maintenance plan.")
+        plans = q(
+            "SELECT p.status,t.active,t.archived_at FROM maintenance_plans p "
+            "JOIN task t ON t.id=p.task_id WHERE p.id=?",
+            (plan_id,),
+        )
+        if not plans:
+            raise ValueError("Maintenance plan was not found.")
+        expected = "Planned" if action == "cancel" else "Cancelled"
+        target = "Cancelled" if action == "cancel" else "Planned"
+        if plans[0]["status"] != expected:
+            raise ValueError("This maintenance plan is no longer in the expected state.")
+        if action == "restore" and (plans[0]["active"] != "Yes" or plans[0]["archived_at"]):
+            raise ValueError("Restore or activate the maintenance task before restoring this plan.")
+        run(
+            "UPDATE maintenance_plans SET status=? WHERE id=? AND status=?",
+            (target, plan_id, expected),
+        )
+        add_audit(
+            user["id"], user["username"], action, "maintenance-plan", plan_id,
+            {"from": expected, "to": target},
+        )
+        message = "Maintenance+plan+cancelled" if action == "cancel" else "Maintenance+plan+restored"
+        return self.redirect(f"/tasks?message={message}")
+
     def complete_task(self, fields, user):
         task_id = self.positive_id(fields.get("id"), "Task")
         rows = q("SELECT * FROM task WHERE id=?", (task_id,))
         if not rows:
             raise ValueError("Maintenance task was not found.")
         task = rows[0]
+        if task["archived_at"]:
+            raise ValueError("Archived maintenance tasks cannot receive new completion records.")
         plan = None
         plan_id = None
         extra_departments, extra_locations = (), ()
@@ -2820,9 +3030,12 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("Enter the item type.")
         asset_id = self.positive_id(fields.get("asset_id"), "Asset") if fields.get("asset_id") else None
         if asset_id:
-            asset = q("SELECT department FROM assets WHERE id=?", (asset_id,))
-            if not asset or (user["role"] == "Department User" and asset[0]["department"] != user["department"]):
-                raise ValueError("Select an asset from your department.")
+            asset = q("SELECT department,archived_at FROM assets WHERE id=?", (asset_id,))
+            if (
+                not asset or asset[0]["archived_at"]
+                or (user["role"] == "Department User" and asset[0]["department"] != user["department"])
+            ):
+                raise ValueError("Select an active inventory asset from your department.")
         location = fields.get("location", "").strip()[:150]
         if kind == "fault":
             ident, _ = run(
@@ -2842,21 +3055,50 @@ class App(BaseHTTPRequestHandler):
         )
         return self.redirect("/requests?message=Request+submitted")
 
-    def requests_page(self, user):
+    def requests_page(self, user, args):
+        record_state = args.get("record", "active")
+        if record_state not in ("active", "closed", "all"):
+            return self.fail("Choose active, closed, or all requests.", user, title="Requests")
+        request_filter = (
+            "(?='all' OR (?='closed' AND status='Closed') "
+            "OR (?='active' AND status!='Closed'))"
+        )
         if user["role"] == "Department User":
-            faults = q("SELECT * FROM fault_requests WHERE department=? ORDER BY created_at DESC", (user["department"],))
-            pickups = q("SELECT * FROM pickup_requests WHERE department=? ORDER BY created_at DESC", (user["department"],))
+            faults = q(
+                "SELECT * FROM fault_requests WHERE department=? AND " + request_filter + " ORDER BY created_at DESC",
+                (user["department"], record_state, record_state, record_state),
+            )
+            pickups = q(
+                "SELECT * FROM pickup_requests WHERE department=? AND " + request_filter + " ORDER BY created_at DESC",
+                (user["department"], record_state, record_state, record_state),
+            )
         else:
-            faults = q("SELECT * FROM fault_requests ORDER BY created_at DESC")
-            pickups = q("SELECT * FROM pickup_requests ORDER BY created_at DESC")
+            faults = q(
+                "SELECT * FROM fault_requests WHERE " + request_filter + " ORDER BY created_at DESC",
+                (record_state, record_state, record_state),
+            )
+            pickups = q(
+                "SELECT * FROM pickup_requests WHERE " + request_filter + " ORDER BY created_at DESC",
+                (record_state, record_state, record_state),
+            )
         links = eco_popover(
             "request-create-options", "New Request",
             "<a class='button' href='/request/fault'>Report a fault</a>"
             "<a class='button secondary' href='/request/pickup'>Request e-waste pickup</a>",
         )
+        filters = (
+            "<form method='get' class='filters'>"
+            + field(
+                "record", "Request records", value=record_state,
+                choices=(("active", "Active"), ("closed", "Closed"), ("all", "All")),
+            )
+            + "<button>Filter</button></form>"
+        )
         return self.page(
             "Requests",
-            "<div class='eco-page-actions'>" + links + "</div>" + self.request_tables(user, faults, pickups),
+            "<div class='eco-page-actions'>" + links
+            + eco_popover("request-filters", "Filters", filters)
+            + "</div>" + self.request_tables(user, faults, pickups),
             user,
         )
 
@@ -2881,7 +3123,11 @@ class App(BaseHTTPRequestHandler):
     def request_status_form(self, user, kind, ident, current):
         choices = ("Open", "In progress", "Resolved", "Closed") if kind == "fault" else ("Pending", "Scheduled", "Collected", "Closed")
         return (
-            form_start("/request/update", user)
+            form_start("/request/update", user).replace(
+                "<form ",
+                "<form data-eco-confirm-request-close='true' data-current-status='" + e(current) + "' ",
+                1,
+            )
             + f"<input type='hidden' name='kind' value='{kind}'><input type='hidden' name='id' value='{ident}'>"
             + field("status", "Status", value=current, choices=choices)
             + "<button class='secondary'>Update</button></form>"
@@ -3024,7 +3270,22 @@ class App(BaseHTTPRequestHandler):
 
     def users_page(self, user):
         rows = q("SELECT * FROM users ORDER BY CASE status WHEN 'Pending' THEN 0 ELSE 1 END,username")
-        departments = list(self.departments())
+        departments = list(self.maintenance_departments())
+        create_form = (
+            form_start("/admin/user-create", user)
+            + "<div class='grid'>"
+            + field("username", "Username", required=True, extra=" maxlength='40' pattern='[a-z0-9][a-z0-9_.-]{1,39}'")
+            + field("full_name", "Name", required=True, extra=" maxlength='100'")
+            + field(
+                "department", "Department", required=True,
+                choices=[("", "Choose a department...")] + [(value, value) for value in departments],
+            )
+            + field("role", "Role", value="Department User", choices=ROLES, required=True)
+            + field("status", "Account status", value="Pending", choices=("Pending", "Active", "Disabled"))
+            + "</div><p class='muted'>A temporary password will be shown once; the new user must change it at first sign-in.</p>"
+            + "<button>Add user</button></form>"
+        )
+        create_drawer = eco_drawer("user-create-editor", "Add user", create_form)
         output = []
         for row in rows:
             choices = tuple(dict.fromkeys(departments + ([row["department"]] if row["department"] else [])))
@@ -3045,8 +3306,88 @@ class App(BaseHTTPRequestHandler):
                 form_start("/admin/user-reset", user) + f"<input type='hidden' name='id' value='{row['id']}'>"
                 + "<button class='secondary'>Issue temporary password</button></form>"
             )
-            output.append([e(row["username"]), e(row["full_name"]), e(row["department"]), e(row["role"]), status_badge(row["status"]), edit + reset])
-        return self.page("User accounts", "<p>Pending registrations become active only after an Admin assigns a role and saves them.</p>" + table(["Username", "Name", "Department", "Role", "Status", "Admin actions"], output), user)
+            lifecycle = ""
+            if row["status"] == "Active":
+                lifecycle = (
+                    form_start("/admin/users", user).replace(
+                        "<form ",
+                        "<form data-eco-confirm-deactivate='true' data-current-status='Active' ",
+                        1,
+                    )
+                    + f"<input type='hidden' name='id' value='{row['id']}'>"
+                    + f"<input type='hidden' name='full_name' value='{e(row['full_name'])}'>"
+                    + f"<input type='hidden' name='department' value='{e(row['department'])}'>"
+                    + f"<input type='hidden' name='role' value='{e(row['role'])}'>"
+                    + "<input type='hidden' name='status' value='Disabled'>"
+                    + "<button class='danger'>Disable user</button></form>"
+                )
+            elif row["status"] == "Pending":
+                lifecycle = (
+                    form_start("/admin/users", user)
+                    + f"<input type='hidden' name='id' value='{row['id']}'>"
+                    + f"<input type='hidden' name='full_name' value='{e(row['full_name'])}'>"
+                    + f"<input type='hidden' name='department' value='{e(row['department'])}'>"
+                    + f"<input type='hidden' name='role' value='{e(row['role'])}'>"
+                    + "<input type='hidden' name='status' value='Disabled'>"
+                    + "<button class='danger' data-eco-confirm='Dismiss this pending account? It will be retained as disabled.'>Dismiss request</button></form>"
+                )
+            elif row["status"] == "Disabled":
+                lifecycle = (
+                    form_start("/admin/users", user)
+                    + f"<input type='hidden' name='id' value='{row['id']}'>"
+                    + f"<input type='hidden' name='full_name' value='{e(row['full_name'])}'>"
+                    + f"<input type='hidden' name='department' value='{e(row['department'])}'>"
+                    + f"<input type='hidden' name='role' value='{e(row['role'])}'>"
+                    + "<input type='hidden' name='status' value='Active'>"
+                    + "<button class='secondary'>Reactivate user</button></form>"
+                )
+            output.append([
+                e(row["username"]), e(row["full_name"]), e(row["department"]), e(row["role"]),
+                status_badge(row["status"]), edit + reset + lifecycle,
+            ])
+        body = (
+            "<div class='eco-page-actions'><button type='button' class='eco-drawer-trigger' "
+            "data-eco-open='user-create-editor'>+ Add User</button></div>"
+            + create_drawer
+            + "<p>Pending registrations become active only after an Admin assigns a role and saves them.</p>"
+            + table(["Username", "Name", "Department", "Role", "Status", "Admin actions"], output)
+        )
+        return self.page("User accounts", body, user)
+
+    def create_user(self, fields, actor):
+        username = fields.get("username", "").strip().lower()
+        full_name = fields.get("full_name", "").strip()
+        department = fields.get("department", "").strip()
+        role, status = fields.get("role", ""), fields.get("status", "")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,39}", username):
+            raise ValueError("Use a 2-40 character username with letters, numbers, dot, underscore, or hyphen.")
+        if not full_name or len(full_name) > 100:
+            raise ValueError("Enter a full name (100 characters maximum).")
+        if not department or len(department) > 100 or department not in self.maintenance_departments():
+            raise ValueError("Choose a department from the available department list.")
+        if role not in ROLES or status not in ("Pending", "Active", "Disabled"):
+            raise ValueError("Choose a valid role and account status.")
+        temporary = secrets.token_urlsafe(18)
+        salt, digest = make_password_hash(temporary)
+        try:
+            ident, _ = run(
+                "INSERT INTO users(username,password_hash,salt,full_name,department,role,status,"
+                "must_change_password,created_at,approved_by) VALUES(?,?,?,?,?,?,?,1,?,?)",
+                (username, digest, salt, full_name, department, role, status, now_text(),
+                 actor["id"] if status == "Active" else None),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError("That username is already registered.") from None
+        add_audit(
+            actor["id"], actor["username"], "create", "user", ident,
+            {"username": username, "department": department, "role": role, "status": status},
+        )
+        body = (
+            f"<p>Account <strong>{e(username)}</strong> was added with status {e(status)}.</p>"
+            "<p>Show this temporary password to the user. It will not be displayed again:</p>"
+            f"<p><code>{e(temporary)}</code></p><p><a class='button' href='/admin/users'>Back to users</a></p>"
+        )
+        return self.page("User added", body, actor)
 
     def update_user(self, fields, actor):
         ident = self.positive_id(fields.get("id"), "User")
@@ -3061,8 +3402,8 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("Enter a full name and choose a valid role and account status.")
         if role == "Department User" and status == "Active" and not department:
             raise ValueError("Department Users need an assigned department before activation.")
-        if department and department != target["department"] and department not in self.departments():
-            raise ValueError("Choose a department from the configured list.")
+        if department and department not in self.maintenance_departments():
+            raise ValueError("Choose a department from the available department list.")
         if target["role"] == "Admin" and target["status"] == "Active" and (role != "Admin" or status != "Active"):
             others = q("SELECT COUNT(*) AS n FROM users WHERE role='Admin' AND status='Active' AND id!=?", (ident,))[0]["n"]
             if not others:
@@ -3108,7 +3449,10 @@ class App(BaseHTTPRequestHandler):
         settings_form = (
             form_start("/admin/settings", user)
             + field("organization", "Organization name", value=settings.get("organization", "GoodEarth EcoTechOps"), required=True)
-            + field("departments", "Departments (one per line)", "textarea", settings.get("departments", "IT"), required=True)
+            + editable_list(
+                "departments", "Department",
+                [value for value in settings.get("departments", "IT").splitlines() if value.strip()],
+            )
             + "<button>Save settings</button></form>"
         )
         body = (
@@ -3121,7 +3465,11 @@ class App(BaseHTTPRequestHandler):
 
     def save_settings(self, fields, user):
         organization = fields.get("organization", "").strip()
-        departments = [part.strip() for part in fields.get("departments", "").splitlines() if part.strip()]
+        raw_departments = fields.get("departments", "")
+        if isinstance(raw_departments, list):
+            departments = [part.strip() for part in raw_departments if part.strip()]
+        else:
+            departments = [part.strip() for part in raw_departments.splitlines() if part.strip()]
         if not organization or len(organization) > 100 or not departments or len(departments) > 100:
             raise ValueError("Enter an organization name and at least one department.")
         if any(len(part) > 100 for part in departments):
