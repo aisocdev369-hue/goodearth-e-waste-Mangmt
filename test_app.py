@@ -371,6 +371,7 @@ class ITOpsTests(unittest.TestCase):
         self.add_user("engineer", "IT Engineer")
         alice_id = self.add_user("alice", "Department User", "IT")
         bob_id = self.add_user("bob", "IT Engineer")
+        finance_id = self.add_user("finance", "Department User", "Finance")
         self.add_user("pending-user", "Department User", "IT", status="Pending")
         app.run("UPDATE settings SET value='IT\nFacilities' WHERE key='departments'")
         asset_id, _ = app.run(
@@ -380,6 +381,10 @@ class ITOpsTests(unittest.TestCase):
         app.run(
             "INSERT INTO assets(asset_tag,name,department,location,created_at,updated_at) VALUES(?,?,?,?,?,?)",
             ("LT-PLAN-2", "Second planner laptop", "Facilities", "Warehouse", app.now_text(), app.now_text()),
+        )
+        app.run(
+            "INSERT INTO assets(asset_tag,name,department,location,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            ("LT-PLAN-3", "Sales laptop", "Sales", "Sales office", app.now_text(), app.now_text()),
         )
         csrf = self.tokens["engineer"][1]
         status, _, page = self.request("/tasks", user="engineer")
@@ -393,8 +398,16 @@ class ITOpsTests(unittest.TestCase):
         self.assertIn("data-placeholder='Assigned users'", page)
         self.assertIn("data-placeholder='Departments'", page)
         self.assertIn("data-placeholder='Locations'", page)
+        self.assertIn("No active maintenance tasks are available yet.", page)
+        self.assertIn("href='/tasks?newtask=1'>Add a maintenance task</a>", page)
+        self.assertIn("value='Finance'>Finance</label>", page)
+        self.assertIn("value='Sales'>Sales</label>", page)
+        self.assertIn("Finance (finance)", page)
         self.assertIn("Log Maintenance Planner", page)
         self.assertIn("action='/export'", page)
+        _, _, new_task_page = self.request("/tasks?newtask=1", user="engineer")
+        self.assertIn("id='task-editor'", new_task_page)
+        self.assertIn("data-eco-autoshow", new_task_page)
         _, _, inventory = self.request("/assets", user="engineer")
         self.assertIn("Alice (alice) - Active", inventory)
         self.assertIn("Pending-User (pending-user) - Pending", inventory)
@@ -413,13 +426,18 @@ class ITOpsTests(unittest.TestCase):
         self.assertEqual(app.stored_list(task["assignees"]), [str(alice_id), str(bob_id)])
         self.assertEqual(app.stored_list(task["departments"]), ["IT", "Facilities"])
         self.assertEqual(app.stored_list(task["locations"]), ["HQ", "Warehouse"])
+        _, _, planner_with_task = self.request("/tasks", user="engineer")
+        self.assertIn(
+            f"<option value='{task['id']}'>Quarterly inspection - {task['asset']} (due {task['next_due']})</option>",
+            planner_with_task,
+        )
 
         plan_fields = {
             "csrf": csrf, "task_id": task["id"],
             "category": "Network & WiFi",
             "scheduled_for": str(app.dt.date.today()),
             "assignees[]": [str(alice_id), str(bob_id)],
-            "departments[]": ["IT", "Facilities"], "locations[]": ["HQ", "Warehouse"],
+            "departments[]": ["IT", "Facilities", "Finance", "Sales"], "locations[]": ["HQ", "Warehouse"],
             "notes": "Coordinate both sites",
         }
         missing_department = dict(plan_fields)
@@ -442,7 +460,7 @@ class ITOpsTests(unittest.TestCase):
         plan = app.q("SELECT * FROM maintenance_plans")[0]
         self.assertEqual(plan["status"], "Planned")
         self.assertEqual(plan["category"], "Network & WiFi")
-        self.assertEqual(app.stored_list(plan["departments"]), ["IT", "Facilities"])
+        self.assertEqual(app.stored_list(plan["departments"]), ["IT", "Facilities", "Finance", "Sales"])
 
         status, _, plan_page = self.request(f"/tasks?plan={plan['id']}", user="engineer")
         self.assertEqual(status, 200)
@@ -453,13 +471,14 @@ class ITOpsTests(unittest.TestCase):
             "done_on": str(app.dt.date.today()), "done_by": "Operations",
             "result": "Completed", "notes": "Completed at both sites",
             "assignees[]": [str(alice_id), str(bob_id)],
-            "departments[]": ["IT", "Facilities"], "locations[]": ["HQ", "Warehouse"],
+            "departments[]": ["IT", "Facilities", "Finance", "Sales"],
+            "locations[]": ["HQ", "Warehouse"],
         }
         status, _, result = self.request("/done", "POST", "engineer", log_fields)
         self.assertEqual(status, 303, result)
         logged = app.q("SELECT * FROM log WHERE plan_id=?", (plan["id"],))[0]
         self.assertEqual(app.stored_list(logged["assignees"]), [str(alice_id), str(bob_id)])
-        self.assertEqual(app.stored_list(logged["departments"]), ["IT", "Facilities"])
+        self.assertEqual(app.stored_list(logged["departments"]), ["IT", "Facilities", "Finance", "Sales"])
         self.assertEqual(app.stored_list(logged["locations"]), ["HQ", "Warehouse"])
         self.assertEqual(app.q("SELECT status FROM maintenance_plans WHERE id=?", (plan["id"],))[0]["status"], "Completed")
 

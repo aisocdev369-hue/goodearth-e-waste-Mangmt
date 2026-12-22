@@ -1582,6 +1582,25 @@ class App(BaseHTTPRequestHandler):
         values = rows[0]["value"].splitlines() if rows else ["IT"]
         return tuple(dict.fromkeys(value.strip() for value in values if value.strip()))
 
+    def maintenance_departments(self):
+        values = list(self.departments())
+        for row in q(
+            "SELECT department AS value FROM users "
+            "UNION SELECT department FROM assets "
+            "UNION SELECT department FROM ewaste "
+            "UNION SELECT department FROM fault_requests "
+            "UNION SELECT department FROM pickup_requests"
+        ):
+            if row["value"]:
+                values.append(row["value"].strip())
+        for row in q(
+            "SELECT departments AS value FROM task "
+            "UNION SELECT departments FROM log "
+            "UNION SELECT departments FROM maintenance_plans"
+        ):
+            values.extend(stored_list(row["value"]))
+        return tuple(dict.fromkeys(value for value in values if value))
+
     @staticmethod
     def maintenance_user_choices(active_only=True):
         condition = "WHERE status='Active' " if active_only else ""
@@ -1637,7 +1656,7 @@ class App(BaseHTTPRequestHandler):
     def validate_maintenance_selections(self, fields, allow_inactive=False, extra_departments=(), extra_locations=()):
         user_choices = self.maintenance_user_choices(active_only=not allow_inactive)
         assignees = self.checkbox_values(fields, "assignees", user_choices, "users")
-        departments = tuple(dict.fromkeys(self.departments() + tuple(extra_departments)))
+        departments = tuple(dict.fromkeys(self.maintenance_departments() + tuple(extra_departments)))
         department_choices = [(value, value) for value in departments]
         selected_departments = self.checkbox_values(fields, "departments", department_choices, "departments")
         locations = tuple(dict.fromkeys(tuple(self.maintenance_locations()) + tuple(extra_locations)))
@@ -2380,7 +2399,7 @@ class App(BaseHTTPRequestHandler):
     def tasks_page(self, user, args):
         assets = self.active_assets(user)
         assignee_choices = self.maintenance_user_choices(active_only=False)
-        department_choices = [(value, value) for value in self.departments()]
+        department_choices = [(value, value) for value in self.maintenance_departments()]
         location_choices = [(value, value) for value in self.maintenance_locations()]
         edit = None
         if args.get("id"):
@@ -2426,7 +2445,7 @@ class App(BaseHTTPRequestHandler):
         )
         task_drawer = eco_drawer(
             "task-editor", "Edit maintenance task" if edit else "Log maintenance",
-            form, bool(edit),
+            form, bool(edit) or args.get("newtask") == "1",
         )
         task_action = (
             "<div class='eco-page-actions'>"
@@ -2443,9 +2462,16 @@ class App(BaseHTTPRequestHandler):
             (str(row["id"]), f"{row['title']} - {row['asset']} (due {row['next_due']})")
             for row in plan_tasks
         ]
+        plan_task_help = (
+            "<p class='muted'>No active maintenance tasks are available yet. "
+            "<a href='/tasks?newtask=1'>Add a maintenance task</a> to continue.</p>"
+            if not plan_tasks else
+            "<p class='muted'><a href='/tasks?newtask=1'>+ Add a maintenance task</a></p>"
+        )
         plan_form = (
             form_start("/maintenance/plan", user)
             + field("task_id", "Maintenance task", value="", choices=plan_task_choices, required=True)
+            + plan_task_help
             + field(
                 "category", "Task category", value="",
                 choices=(("", "Choose a category..."),) + TASK_CATEGORIES, required=True,
