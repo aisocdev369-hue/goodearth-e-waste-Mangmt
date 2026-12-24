@@ -44,6 +44,11 @@ TASK_CATEGORIES = (
     "Hardware & Spare Parts replacements",
     "Other issue",
 )
+MAINTENANCE_CHECKLIST = (
+    "Work completed as planned",
+    "Asset function verified",
+    "Follow-up needs recorded",
+)
 CERTIFICATE_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg"}
 ASSET_FILE_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".doc", ".docx", ".xls", ".xlsx", ".txt", ".csv"}
 ASSET_IMPORT_COLUMNS = (
@@ -256,10 +261,12 @@ def setup():
         ensure_column(con, "task", "assignees", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column(con, "task", "departments", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column(con, "task", "locations", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(con, "task", "asset_ids", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column(con, "log", "created_by", "INTEGER")
         ensure_column(con, "log", "assignees", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column(con, "log", "departments", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column(con, "log", "locations", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(con, "log", "checklist", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column(con, "log", "plan_id", "INTEGER")
         ensure_column(con, "maintenance_plans", "category", "TEXT NOT NULL DEFAULT ''")
         con.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
@@ -299,6 +306,14 @@ def setup():
                 asset_id = cur.lastrowid
                 assets_by_tag[name] = asset_id
             con.execute("UPDATE task SET asset_id=? WHERE id=?", (asset_id, row["id"]))
+        for row in con.execute("SELECT id,asset_id,asset_ids FROM task").fetchall():
+            if stored_list(row["asset_ids"]):
+                continue
+            if row["asset_id"]:
+                con.execute(
+                    "UPDATE task SET asset_ids=? WHERE id=?",
+                    (json.dumps([str(row["asset_id"])]), row["id"]),
+                )
 
 
 def make_password_hash(password, salt=None):
@@ -399,7 +414,7 @@ def field(name, label, kind="text", value="", required=False, choices=(), extra=
     return f"<label for='{e(name)}'>{e(label)}{control}</label>"
 
 
-def checkbox_group(name, label, choices, selected=()):
+def checkbox_group(name, label, choices, selected=(), open=False):
     selected_values = {str(value) for value in selected}
     boxes = []
     for value, label_text in choices:
@@ -412,8 +427,9 @@ def checkbox_group(name, label, choices, selected=()):
     selection_label = (
         f"{len(selected_values)} selected" if selected_values else "Choose..."
     )
+    open_attribute = " open" if open else ""
     return (
-        f"<details class='multi-select'><summary data-multi-select-summary "
+        f"<details class='multi-select'{open_attribute}><summary data-multi-select-summary "
         f"data-placeholder='{e(label)}'>{e(label)}: {selection_label}</summary>"
         f"<fieldset class='multi-select-options'><legend>{e(label)}</legend>"
         f"{content}</fieldset></details>"
@@ -1756,6 +1772,19 @@ class App(BaseHTTPRequestHandler):
         approvals = q("SELECT * FROM ewaste WHERE approval_status='Pending' ORDER BY entry_date")
         open_faults = q("SELECT COUNT(*) AS n FROM fault_requests WHERE status='Open'")[0]["n"]
         pickup_count = q("SELECT COUNT(*) AS n FROM pickup_requests WHERE status='Pending'")[0]["n"]
+        overdue_count = sum(1 for row in due if row["next_due"] < str(dt.date.today()))
+        upcoming_count = len(due) - overdue_count
+        maintenance_alert = ""
+        if due:
+            review_link = (
+                " <a href='/tasks'>Review maintenance schedule</a>"
+                if role in ("Admin", "IT Engineer") else ""
+            )
+            maintenance_alert = (
+                "<div class='notice' role='status'><strong>Maintenance attention:</strong> "
+                + f"{overdue_count} overdue; {upcoming_count} due within 7 days."
+                + review_link + "</div>"
+            )
         role_extras = ""
         if role in ("Admin", "Manager"):
             details = "; ".join(
@@ -1771,7 +1800,7 @@ class App(BaseHTTPRequestHandler):
             fault_details = f"{open_faults} fault reports are open."
             pickup_details = f"{pickup_count} pickups are pending."
         body = (
-            "<div class='cards'>"
+            maintenance_alert + "<div class='cards'>"
             + eco_kpi(len(due), "Maintenance due this week", due_details)
             + eco_kpi(len(pending), "E-waste not yet disposed", ewaste_details)
             + eco_kpi(open_faults, "Open fault reports", fault_details)
@@ -2514,6 +2543,14 @@ class App(BaseHTTPRequestHandler):
             if edit and edit["asset_id"] and not any(row["id"] == edit["asset_id"] for row in assets):
                 linked = q("SELECT id,asset_tag,name FROM assets WHERE id=?", (edit["asset_id"],))
                 assets.extend(linked)
+            if edit:
+                edit_asset_ids = stored_list(edit["asset_ids"])
+                if not edit_asset_ids and edit["asset_id"]:
+                    edit_asset_ids = [str(edit["asset_id"])]
+                for asset_id in edit_asset_ids:
+                    if not any(row["id"] == int(asset_id) for row in assets):
+                        linked = q("SELECT id,asset_tag,name FROM assets WHERE id=?", (int(asset_id),))
+                        assets.extend(linked)
         form = form_start("/task/save", user)
         if edit:
             form += f"<input type='hidden' name='id' value='{edit['id']}'>"
@@ -2522,9 +2559,15 @@ class App(BaseHTTPRequestHandler):
         if edit and not edit["category"]:
             category_choices = (("", "Choose a category..."),) + TASK_CATEGORIES
             category_required = False
+        asset_choices = [(str(row["id"]), f"{row['asset_tag']} - {row['name']}") for row in assets]
+        selected_asset_ids = (
+            stored_list(edit["asset_ids"]) if edit else ()
+        )
+        if edit and not selected_asset_ids and edit["asset_id"]:
+            selected_asset_ids = [str(edit["asset_id"])]
         form += (
             "<div class='grid'>"
-            + field("asset_id", "Linked asset", value=edit["asset_id"] if edit else "", required=True, choices=option_rows(assets))
+            + checkbox_group("asset_ids", "Linked asset", asset_choices, selected_asset_ids, True)
             + field("title", "Maintenance task", value=edit["title"] if edit else "", required=True)
             + field(
                 "category", "Task category", value=edit["category"] if edit else "",
@@ -2705,7 +2748,20 @@ class App(BaseHTTPRequestHandler):
                     display += f" <strong class='muted'>{(today-d).days} days overdue</strong>"
             except ValueError:
                 display = e(due)
-            asset = row["linked_tag"] if "linked_tag" in row.keys() else row["asset"]
+            asset_ids = stored_list(row["asset_ids"]) if "asset_ids" in row.keys() else []
+            if not asset_ids and row["asset_id"]:
+                asset_ids = [str(row["asset_id"])]
+            if asset_ids:
+                linked_assets = q(
+                    "SELECT asset_tag,name FROM assets WHERE id IN ("
+                    + ",".join("?" for _ in asset_ids) + ")",
+                    tuple(int(asset_id) for asset_id in asset_ids),
+                )
+                asset = ", ".join(
+                    f"{asset['asset_tag']} - {asset['name']}" for asset in linked_assets
+                ) or row["asset"]
+            else:
+                asset = row["linked_tag"] if "linked_tag" in row.keys() else row["asset"]
             archived = bool(row["archived_at"])
             task_action = ""
             if user["role"] in ("Admin", "IT Engineer"):
@@ -2769,6 +2825,10 @@ class App(BaseHTTPRequestHandler):
                 "locations", "Locations involved",
                 [(value, value) for value in locations], location_values,
             )
+            + checkbox_group(
+                "checklist", "Completion checklist (optional)",
+                [(item, item) for item in MAINTENANCE_CHECKLIST],
+            )
             + field("notes", "Notes", "textarea", value=plan["plan_notes"] if plan else "")
             + "<button>Record maintenance</button></form>"
         )
@@ -2798,15 +2858,42 @@ class App(BaseHTTPRequestHandler):
         active = fields.get("active", "")
         if active not in ("Yes", "No"):
             raise ValueError("Select whether this task is active.")
-        asset_id = self.positive_id(fields.get("asset_id"), "Asset") if fields.get("asset_id") else None
-        asset = q("SELECT * FROM assets WHERE id=?", (asset_id,)) if asset_id else []
-        if asset_id and not asset:
-            raise ValueError("Select an asset that exists in the inventory.")
-        if asset_id and asset[0]["archived_at"] and (
-            not existing or existing[0]["asset_id"] != asset_id
-        ):
-            raise ValueError("Archived assets cannot be linked to a new maintenance task.")
-        asset_text = asset[0]["name"] if asset else fields.get("asset", "").strip()
+        asset_rows = self.active_assets(user)
+        asset_choices = [(str(row["id"]), f"{row['asset_tag']} - {row['name']}") for row in asset_rows]
+        if ident:
+            for asset_id in stored_list(existing[0]["asset_ids"]):
+                if not any(str(row["id"]) == asset_id for row in asset_rows):
+                    linked = q("SELECT id,asset_tag,name FROM assets WHERE id=?", (int(asset_id),))
+                    asset_choices.extend((str(row["id"]), f"{row['asset_tag']} - {row['name']}") for row in linked)
+        asset_ids = self.checkbox_values(fields, "asset_ids", asset_choices, "linked assets")
+        if not asset_ids and fields.get("asset_id"):
+            legacy_asset_id = str(self.positive_id(fields.get("asset_id"), "Asset"))
+            asset_ids = [legacy_asset_id]
+        if not asset_ids:
+            raise ValueError("Select at least one linked asset.")
+        allowed_asset_ids = {str(value) for value, _label in asset_choices}
+        if any(asset_id not in allowed_asset_ids for asset_id in asset_ids):
+            raise ValueError("Choose linked assets from the listed options.")
+
+        assets = q(
+            "SELECT id,asset_tag,name,archived_at FROM assets WHERE id IN ("
+            + ",".join("?" for _ in asset_ids) + ")",
+            tuple(int(asset_id) for asset_id in asset_ids),
+        )
+        assets_by_id = {str(asset["id"]): asset for asset in assets}
+        if len(assets) != len(asset_ids):
+            raise ValueError("Select assets that exist in the inventory.")
+        for asset_id in asset_ids:
+            asset = assets_by_id[asset_id]
+            if asset["archived_at"] and (
+                not existing or str(existing[0]["asset_id"]) != asset_id
+            ):
+                raise ValueError("Archived assets cannot be linked to a new maintenance task.")
+        primary_asset_id = int(asset_ids[0])
+        asset_id = primary_asset_id
+        asset_text = ", ".join(
+            assets_by_id[asset_id]["name"] for asset_id in asset_ids
+        )
         if not asset_text:
             raise ValueError("Select an asset from the inventory.")
         assignees, departments, locations = self.validate_maintenance_selections(fields, allow_inactive=True)
@@ -2814,15 +2901,16 @@ class App(BaseHTTPRequestHandler):
             title[:200], asset_text[:200], str(days), str(due), fields.get("owner", "")[:100],
             active, asset_id, category, notes[:2000],
             json.dumps(assignees), json.dumps(departments), json.dumps(locations),
+            json.dumps(asset_ids),
         )
         names = (
             "title", "asset", "every_days", "next_due", "owner", "active", "asset_id",
-            "category", "notes", "assignees", "departments", "locations",
+            "category", "notes", "assignees", "departments", "locations", "asset_ids",
         )
         if ident:
             run(
                 "UPDATE task SET title=?,asset=?,every_days=?,next_due=?,owner=?,active=?,asset_id=?,category=?,notes=?,"
-                "assignees=?,departments=?,locations=? "
+                "assignees=?,departments=?,locations=?,asset_ids=? "
                 "WHERE id=?",
                 values + (ident,),
             )
@@ -2831,7 +2919,7 @@ class App(BaseHTTPRequestHandler):
         else:
             ident, _ = run(
                 "INSERT INTO task(title,asset,every_days,next_due,owner,active,asset_id,category,notes,"
-                "assignees,departments,locations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "assignees,departments,locations,asset_ids) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 values,
             )
             action = "create"
@@ -2962,14 +3050,20 @@ class App(BaseHTTPRequestHandler):
             fields, allow_inactive=True, extra_departments=extra_departments,
             extra_locations=extra_locations,
         )
+        checklist = self.checkbox_values(
+            fields, "checklist",
+            [(item, item) for item in MAINTENANCE_CHECKLIST],
+            "checklist items",
+        )
         with closing(connect()) as con, con:
             cursor = con.execute(
-                "INSERT INTO log(task_id,done_on,done_by,result,notes,created_by,assignees,departments,locations,plan_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO log(task_id,done_on,done_by,result,notes,created_by,assignees,departments,locations,plan_id,checklist) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     task_id, str(done), fields.get("done_by", "")[:100], result,
                     fields.get("notes", "")[:1000], user["id"], json.dumps(assignees),
                     json.dumps(departments), json.dumps(locations), plan_id,
+                    json.dumps(checklist),
                 ),
             )
             log_id = cursor.lastrowid
@@ -2987,7 +3081,8 @@ class App(BaseHTTPRequestHandler):
         add_audit(
             user["id"], user["username"], "complete", "maintenance", log_id,
             {"task_id": task_id, "result": result, "plan_id": plan_id,
-             "assignees": assignees, "departments": departments, "locations": locations},
+             "assignees": assignees, "departments": departments, "locations": locations,
+             "checklist": checklist},
         )
         return self.redirect("/tasks?message=Maintenance+completion+recorded")
 
@@ -3190,7 +3285,7 @@ class App(BaseHTTPRequestHandler):
         except ValueError as err:
             return self.fail(str(err), user, title="Reports")
         logs = q(
-            "SELECT l.done_on,t.title,t.asset,l.done_by,l.assignees,l.departments,l.locations,l.result,l.notes FROM log l "
+            "SELECT l.done_on,t.title,t.asset,l.done_by,l.assignees,l.departments,l.locations,l.result,l.notes,l.checklist FROM log l "
             "JOIN task t ON t.id=l.task_id WHERE l.done_on BETWEEN ? AND ? ORDER BY l.done_on DESC",
             (start, end),
         )
@@ -3199,6 +3294,7 @@ class App(BaseHTTPRequestHandler):
                 e(row["done_on"]), e(row["title"]), e(row["asset"]), e(row["done_by"]),
                 e(self.display_user_ids(row["assignees"])), e(self.display_values(row["departments"])),
                 e(self.display_values(row["locations"])), e(row["result"]), e(row["notes"]),
+                e(self.display_values(row["checklist"])),
             ]
             for row in logs
         ]
@@ -3221,7 +3317,7 @@ class App(BaseHTTPRequestHandler):
             + f"<p class='muted'>Period: {e(start)} to {e(end)}</p>"
             + "<h2>Maintenance completions</h2>"
             + table(
-                ["Date", "Task", "Asset", "Lead", "Users", "Departments", "Locations", "Result", "Notes"],
+                ["Date", "Task", "Asset", "Lead", "Users", "Departments", "Locations", "Result", "Notes", "Checklist"],
                 log_rows,
             )
             + "<h2>E-waste collected</h2>"
@@ -3247,11 +3343,11 @@ class App(BaseHTTPRequestHandler):
             filename = "ewaste.csv"
         else:
             rows = q(
-                "SELECT l.done_on,t.title,t.asset,l.done_by,l.assignees,l.departments,l.locations,l.result,l.notes FROM log l "
+                "SELECT l.done_on,t.title,t.asset,l.done_by,l.assignees,l.departments,l.locations,l.result,l.notes,l.checklist FROM log l "
                 "JOIN task t ON t.id=l.task_id WHERE l.done_on BETWEEN ? AND ? ORDER BY l.done_on",
                 (start, end),
             )
-            header = ["Date", "Task", "Asset", "Lead", "Users", "Departments", "Locations", "Result", "Notes"]
+            header = ["Date", "Task", "Asset", "Lead", "Users", "Departments", "Locations", "Result", "Notes", "Checklist"]
             filename = "maintenance.csv"
         out = io.StringIO(newline="")
         writer = csv.writer(out)
@@ -3262,6 +3358,7 @@ class App(BaseHTTPRequestHandler):
                 values[4] = self.display_user_ids(values[4])
                 values[5] = self.display_values(values[5])
                 values[6] = self.display_values(values[6])
+                values[9] = self.display_values(values[9])
             writer.writerow(["'" + str(cell) if cell and str(cell)[0] in "=+-@" else cell for cell in values])
         return self.send(
             out.getvalue(), 200, "text/csv; charset=utf-8",

@@ -1,6 +1,6 @@
 # GoodEarth EcoTechOps
 
-GoodEarth EcoTechOps brings e-waste disposal, asset inventory, fault reports, and scheduled IT maintenance together in one app. It uses Python 3's standard library and SQLite; there are no third-party Python packages.
+GoodEarth EcoTechOps brings asset inventory, scheduled IT maintenance, fault and pickup requests, and e-waste disposal tracking together in one app. It uses Python 3's standard library and SQLite; there are no third-party Python packages.
 
 ## Stack
 
@@ -9,11 +9,19 @@ GoodEarth EcoTechOps brings e-waste disposal, asset inventory, fault reports, an
 | Language | Python 3, standard library only |
 | Web server | `http.server.ThreadingHTTPServer` |
 | Database | SQLite (`data/itops.db`) |
-| Frontend | Server-rendered HTML with inline CSS and a small password show/hide script |
+| Frontend | Server-rendered HTML, inline CSS, and small JavaScript helpers for dialogs, dropdowns, and password visibility |
 | Authentication | Individual accounts, PBKDF2-hashed passwords, expiring sessions |
 | Reports | Printable HTML and CSV via Python's `csv` module |
 | Codespaces | `run.sh` |
 | Ubuntu | `install.sh`, systemd service, UFW loopback rule, daily cron backup |
+
+## Features
+
+- **Asset inventory:** Track asset tags, status, assignment, department, location, and hardware details. Attach documents, import assets from CSV, and archive or restore inventory records.
+- **Maintenance:** Schedule recurring tasks, select multiple linked assets, and plan work by date, team, department, and location. The dashboard highlights active tasks that are overdue or due within seven days. Completion logs support an optional checklist and are available in reports and CSV exports.
+- **E-waste:** Record disposals, track status, route requests for approval, and attach recycler certificates. Disposal entries can link to an inventory asset or record an outside asset manually.
+- **Requests:** Let department users submit fault and pickup requests; authorized staff can update their status.
+- **Administration and reporting:** Manage accounts, roles, and departments; review audit history; view date-filtered reports; and create database and upload backups.
 
 ## GitHub Codespaces
 
@@ -62,7 +70,7 @@ Existing `ewaste`, `task`, and `log` rows are retained. The app adds schema fiel
 
 On Ubuntu, the installer copies the project database into `/var/lib/itops/itops.db` with SQLite's backup API only when that destination database does not already exist. Existing target data is not overwritten.
 
-Maintenance tasks and planned work use the same task-category options: software/OS and application upgrades, network and WiFi, hardware and spare-parts replacements, or other issues. Other issues require a descriptive note. Task assignments, planner participants, departments, and locations use expandable multi-select dropdowns. The **Log Maintenance Planner** schedules a task for a date and selected departments/locations/users; it links to task creation when no active task exists. Planner departments include configured departments and department values found in users, assets, and existing maintenance/disposal/request records. Logging a planned task records those selections and marks the plan complete. Asset forms offer configured department choices and a dropdown of registered users, including inactive accounts, while preserving legacy assignments. Disposal requests can link an inventory asset or record an outside asset manually without adding it to inventory. Maintenance reports and the task-page **Export logs** menu download a date-filtered CSV with the recorded team, departments, and locations.
+Maintenance tasks and planned work use the same task-category options: software/OS and application upgrades, network and WiFi, hardware and spare-parts replacements, or other issues. Other issues require a descriptive note. The dashboard highlights active maintenance that is overdue or due within seven days. Completion logs can optionally record a short checklist: work completed as planned, asset function verified, and follow-up needs recorded. Checklist selections are retained in maintenance history and reports. The **Log Maintenance** menu shows the linked-inventory-asset options with checkboxes, open by default, so users can select one or more assets. Task assignments, planner participants, departments, locations, and linked assets use expandable multi-select controls. The **Log Maintenance Planner** schedules a task for a date and selected departments/locations/users; it links to task creation when no active task exists. Planner departments include configured departments and department values found in users, assets, and existing maintenance/disposal/request records. Logging a planned task records those selections and marks the plan complete. Asset forms offer configured department choices and a dropdown of registered users, including inactive accounts, while preserving legacy assignments. Disposal requests can link an inventory asset or record an outside asset manually without adding it to inventory. Maintenance reports and the task-page **Export logs** menu download a date-filtered CSV with the recorded checklist, team, departments, and locations.
 
 Record removal is reversible where appropriate: inventory assets and maintenance tasks can be archived and restored, and planned maintenance can be cancelled and restored. These records and their history are retained. Admins can add users with one-time temporary passwords and disable or reactivate accounts. Settings provide add/remove controls for department rows; requests can be closed, filtered out of the active list, and reopened. E-waste disposals are rejected or advanced through their approval/status workflow rather than deleted. Audit entries and maintenance completion history remain immutable.
 

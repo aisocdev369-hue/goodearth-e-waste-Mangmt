@@ -445,8 +445,14 @@ class ITOpsTests(unittest.TestCase):
             "INSERT INTO assets(asset_tag,name,created_at,updated_at) VALUES('LT-TASK','Task laptop',?,?)",
             (app.now_text(), app.now_text()),
         )
+        second_asset_id, _ = app.run(
+            "INSERT INTO assets(asset_tag,name,created_at,updated_at) VALUES('LT-TASK-2','Second task laptop',?,?)",
+            (app.now_text(), app.now_text()),
+        )
         status, _, page = self.request("/tasks", user="engineer")
         self.assertEqual(status, 200)
+        self.assertIn("Linked asset", page)
+        self.assertIn("name='asset_ids[]'", page)
         for label in (
             "Software (OS) &amp; Application upgrade",
             "Network &amp; WiFi",
@@ -457,7 +463,7 @@ class ITOpsTests(unittest.TestCase):
         self.assertIn("Notes (required for Other issue)", page)
 
         fields = {
-            "csrf": self.tokens["engineer"][1], "asset_id": asset_id, "title": "Investigate device",
+            "csrf": self.tokens["engineer"][1], "asset_ids[]": [str(asset_id), str(second_asset_id)], "title": "Investigate device",
             "category": "Other issue", "notes": "", "every_days": "30",
             "next_due": "2026-12-30", "owner": "Alex", "active": "Yes",
         }
@@ -474,6 +480,30 @@ class ITOpsTests(unittest.TestCase):
             (task["category"], task["notes"]),
             ("Other issue", "Investigate an unclassified application error"),
         )
+        selected_task = app.q("SELECT asset_id,asset_ids FROM task")[0]
+        self.assertEqual(selected_task["asset_id"], asset_id)
+        self.assertEqual(
+            app.stored_list(selected_task["asset_ids"]),
+            [str(asset_id), str(second_asset_id)],
+        )
+
+    def test_dashboard_shows_upcoming_and_overdue_maintenance_alerts(self):
+        self.add_user("engineer", "IT Engineer")
+        today = app.dt.date.today()
+        for title, due in (
+            ("Overdue inspection", today - app.dt.timedelta(days=1)),
+            ("Upcoming inspection", today + app.dt.timedelta(days=3)),
+        ):
+            app.run(
+                "INSERT INTO task(title,asset,every_days,next_due,owner,active) VALUES(?,?,?,?,?,'Yes')",
+                (title, "LT-ALERT", "30", str(due), "Operations"),
+            )
+
+        status, _, dashboard = self.request("/", user="engineer")
+        self.assertEqual(status, 200)
+        self.assertIn("Maintenance attention:", dashboard)
+        self.assertIn("1 overdue; 1 due within 7 days.", dashboard)
+        self.assertIn("Review maintenance schedule", dashboard)
 
     def test_maintenance_assignments_planner_logging_and_csv_export(self):
         self.add_user("engineer", "IT Engineer")
@@ -581,6 +611,7 @@ class ITOpsTests(unittest.TestCase):
             "assignees[]": [str(alice_id), str(bob_id)],
             "departments[]": ["IT", "Facilities", "Finance", "Sales"],
             "locations[]": ["HQ", "Warehouse"],
+            "checklist[]": ["Work completed as planned", "Asset function verified"],
         }
         status, _, result = self.request("/done", "POST", "engineer", log_fields)
         self.assertEqual(status, 303, result)
@@ -588,6 +619,10 @@ class ITOpsTests(unittest.TestCase):
         self.assertEqual(app.stored_list(logged["assignees"]), [str(alice_id), str(bob_id)])
         self.assertEqual(app.stored_list(logged["departments"]), ["IT", "Facilities", "Finance", "Sales"])
         self.assertEqual(app.stored_list(logged["locations"]), ["HQ", "Warehouse"])
+        self.assertEqual(
+            app.stored_list(logged["checklist"]),
+            ["Work completed as planned", "Asset function verified"],
+        )
         self.assertEqual(app.q("SELECT status FROM maintenance_plans WHERE id=?", (plan["id"],))[0]["status"], "Completed")
 
         status, _, result = self.request("/maintenance/plan", "POST", "engineer", plan_fields)
@@ -644,6 +679,8 @@ class ITOpsTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/csv", headers["Content-Type"])
         self.assertIn("Departments", csv_report)
+        self.assertIn("Checklist", csv_report)
+        self.assertIn("Work completed as planned", csv_report)
         self.assertIn("Facilities", csv_report)
         self.assertIn("Warehouse", csv_report)
 
