@@ -1,0 +1,6 @@
+
+data/
+
+.password
+.vscode/
+__pycache__/
