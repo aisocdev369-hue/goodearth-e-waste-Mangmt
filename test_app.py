@@ -1046,6 +1046,214 @@ class ITOpsTests(unittest.TestCase):
             self.assertIn("itops.db", archive.namelist())
             self.assertIn("certificates/test.pdf", archive.namelist())
             self.assertIn("asset-files/test.pdf", archive.namelist())
+            self.assertIn("manifest.json", archive.namelist())
+
+    def test_feature_migration_is_numbered_and_idempotent(self):
+        app.setup()
+        app.setup()
+        versions = app.q("SELECT version,name FROM schema_migrations")
+        self.assertEqual([(row["version"], row["name"]) for row in versions], [
+            (1, "notifications-transfers-backups"),
+        ])
+        columns = {row["name"] for row in app.q("PRAGMA table_info(users)")}
+        self.assertIn("email", columns)
+        self.assertIn("due_on", {row["name"] for row in app.q("PRAGMA table_info(fault_requests)")})
+
+    def test_invalid_asset_csv_row_reports_line_and_import_is_atomic(self):
+        self.add_user("engineer", "IT Engineer")
+        boundary = "bad-asset-import"
+        csv_data = b"asset_tag,name\nLT-VALID,Valid laptop\nLT-INVALID,\n"
+        body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n"
+            f"{self.tokens['engineer'][1]}\r\n".encode()
+            + f"--{boundary}\r\nContent-Disposition: form-data; name=\"inventory_file\"; filename=\"assets.csv\"\r\n"
+              "Content-Type: text/csv\r\n\r\n".encode()
+            + csv_data
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        conn.request(
+            "POST", "/assets/import", body=body,
+            headers={
+                "Cookie": f"itops_session={self.tokens['engineer'][0]}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+        )
+        response = conn.getresponse()
+        status, result = response.status, response.read().decode("utf-8", "replace")
+        conn.close()
+        self.assertEqual(status, 400)
+        self.assertIn("CSV row 3", result)
+        self.assertEqual(app.q("SELECT COUNT(*) AS n FROM assets")[0]["n"], 0)
+
+    def test_asset_transfer_reason_history_append_only_and_csv_export(self):
+        self.add_user("engineer", "IT Engineer")
+        asset_id, _ = app.run(
+            "INSERT INTO assets(asset_tag,name,department,location,assigned_to,created_at,updated_at) "
+            "VALUES('LT-MOVE','Transfer laptop','IT','HQ','tech',?,?)",
+            (app.now_text(), app.now_text()),
+        )
+        fields = {
+            "csrf": self.tokens["engineer"][1], "id": str(asset_id),
+            "asset_tag": "LT-MOVE", "name": "Transfer laptop", "category": "Laptop",
+            "serial": "", "department": "IT", "location": "Warehouse",
+            "status": "In service", "assigned_to": "new owner",
+        }
+        status, _, error = self.request("/asset/save", "POST", "engineer", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("reason", error.lower())
+        self.assertEqual(app.q("SELECT COUNT(*) AS n FROM asset_transfer_events")[0]["n"], 0)
+
+        fields["transfer_reason"] = "Moved to the warehouse"
+        status, _, result = self.request("/asset/save", "POST", "engineer", fields)
+        self.assertEqual(status, 303, result)
+        events = app.q("SELECT * FROM asset_transfer_events WHERE asset_id=? ORDER BY field_name", (asset_id,))
+        self.assertEqual([row["field_name"] for row in events], ["assigned_to", "location"])
+        self.assertTrue(all(row["reason"] == "Moved to the warehouse" for row in events))
+        _, _, page = self.request(f"/assets?id={asset_id}", user="engineer")
+        self.assertIn("Asset transfer history", page)
+        self.assertIn("Moved to the warehouse", page)
+        start = str(app.dt.date.today().replace(day=1))
+        end = str(app.dt.date.today())
+        status, _, report = self.request(
+            f"/export?type=transfers&from={start}&to={end}", user="engineer",
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("Moved to the warehouse", report)
+        with self.assertRaises(sqlite3.IntegrityError):
+            app.run("DELETE FROM asset_transfer_events WHERE id=?", (events[0]["id"],))
+
+    def test_due_notifications_send_once_and_fallback_to_admin_outbox(self):
+        self.add_user("admin", "Admin")
+        owner_id = self.add_user("tech", "IT Engineer")
+        app.run("UPDATE users SET email='tech@example.test' WHERE id=?", (owner_id,))
+        due = str(app.dt.date.today() + app.dt.timedelta(days=7))
+        task_id, _ = app.run(
+            "INSERT INTO task(title,asset,every_days,next_due,owner,active) VALUES(?,?,?,?,?,'Yes')",
+            ("Patch cycle", "LT-NOTIFY", "30", due, "tech"),
+        )
+        smtp_env = {
+            "ITOPS_SMTP_HOST": "smtp.example.test",
+            "ITOPS_SMTP_FROM": "alerts@example.test",
+            "ITOPS_SMTP_PORT": "25",
+            "ITOPS_SMTP_STARTTLS": "0",
+            "ITOPS_SMTP_USER": "",
+            "ITOPS_SMTP_PASSWORD": "",
+        }
+        with patch.dict(os.environ, smtp_env):
+            with patch("app.smtplib.SMTP") as smtp:
+                server = smtp.return_value.__enter__.return_value
+                server.send_message.return_value = {}
+                first = app.run_due_notifications()
+                second = app.run_due_notifications()
+                self.assertEqual(first["Sent"], 1)
+                self.assertEqual(second["Duplicate"], 1)
+                self.assertEqual(server.send_message.call_count, 1)
+        notification = app.q(
+            "SELECT * FROM notification_outbox WHERE item_type='maintenance-task' AND item_id=?",
+            (task_id,),
+        )[0]
+        self.assertEqual(notification["status"], "Sent")
+        self.assertEqual(notification["recipient"], "tech@example.test")
+
+        app.run(
+            "INSERT INTO task(title,asset,every_days,next_due,owner,active) VALUES(?,?,?,?,?,'Yes')",
+            ("Unconfigured mail", "LT-OUTBOX", "30", due, "tech"),
+        )
+        with patch.dict(os.environ, {
+            "ITOPS_SMTP_HOST": "", "ITOPS_SMTP_FROM": "",
+            "ITOPS_NOTIFICATION_ADMIN": "",
+        }):
+            app.run_due_notifications()
+            app.run_due_notifications()
+        rows = app.q(
+            "SELECT id FROM notification_outbox WHERE item_type='maintenance-task' AND subject LIKE '%Unconfigured mail%'"
+        )
+        self.assertEqual(len(rows), 1)
+        status, _, outbox = self.request("/admin/notifications", user="admin")
+        self.assertEqual(status, 200)
+        self.assertIn("Unconfigured mail", outbox)
+        self.assertEqual(self.request("/admin/notifications", user="tech")[0], 403)
+
+    def test_task_and_fault_escalations_queue_owner_before_admin(self):
+        self.add_user("admin", "Admin")
+        owner_id = self.add_user("tech", "IT Engineer")
+        app.run("UPDATE users SET email='tech@example.test' WHERE id=?", (owner_id,))
+        app.run("UPDATE users SET email='admin@example.test' WHERE username='admin'")
+        due = str(app.dt.date.today() - app.dt.timedelta(days=4))
+        task_id, _ = app.run(
+            "INSERT INTO task(title,asset,every_days,next_due,owner,active) VALUES(?,?,?,?,?,'Yes')",
+            ("Overdue maintenance", "LT-LATE", "30", due, "tech"),
+        )
+        fault_id, _ = app.run(
+            "INSERT INTO fault_requests(requester_id,department,title,description,due_on,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (owner_id, "IT", "Overdue fault", "Device not working", due, app.now_text(), app.now_text()),
+        )
+        with patch.dict(os.environ, {
+            "ITOPS_SMTP_HOST": "", "ITOPS_SMTP_FROM": "",
+            "ITOPS_NOTIFICATION_ADMIN": "",
+        }):
+            app.run_due_notifications()
+        rows = app.q(
+            "SELECT item_type,item_id,recipient FROM notification_outbox "
+            "WHERE item_type LIKE '%-escalation-%' ORDER BY id"
+        )
+        self.assertEqual(
+            [(row["item_type"], row["item_id"]) for row in rows],
+            [
+                ("task-escalation-owner", task_id), ("task-escalation-admin", task_id),
+                ("fault-escalation-owner", fault_id), ("fault-escalation-admin", fault_id),
+            ],
+        )
+        self.assertEqual(
+            [row["recipient"] for row in rows],
+            ["tech@example.test", "admin@example.test", "tech@example.test", "admin@example.test"],
+        )
+
+    def test_offsite_backup_checksum_and_restore_test_report(self):
+        target = os.path.join(self.temp.name, "offsite")
+        os.mkdir(target)
+        with patch.dict(os.environ, {"ITOPS_BACKUP_TARGET": target}):
+            archive_path = app.backup_database()
+        copy = app.q("SELECT * FROM backup_copies WHERE backup_name=?", (os.path.basename(archive_path),))[0]
+        self.assertEqual(copy["status"], "Copied")
+        copied_path = os.path.join(target, os.path.basename(archive_path))
+        self.assertEqual(app.sha256_file(copied_path), copy["checksum"])
+
+        report_path, passed = app.restore_test()
+        self.assertTrue(passed)
+        with open(report_path, encoding="utf-8") as source:
+            report = app.json.load(source)
+        self.assertTrue(report["checks"]["table_counts"] == "passed")
+        self.assertEqual(report["checks"]["database_integrity"], "ok")
+
+        with patch("app.list_backups", return_value=[]):
+            failed_report, passed = app.restore_test()
+        self.assertFalse(passed)
+        with open(failed_report, encoding="utf-8") as source:
+            report = app.json.load(source)
+        self.assertIn("No ZIP backup", report["errors"][0])
+
+        missing_manifest = os.path.join(app.DATA, "backups", "itops-99999999T999999Z.zip")
+        with zipfile.ZipFile(missing_manifest, "w") as archive:
+            archive.writestr("itops.db", b"not a valid database")
+        with patch("app.list_backups", return_value=[os.path.basename(missing_manifest)]):
+            failed_report, passed = app.restore_test()
+        self.assertFalse(passed)
+        with open(failed_report, encoding="utf-8") as source:
+            report = app.json.load(source)
+        self.assertIn("manifest is missing", report["errors"][0])
+
+        missing_target = os.path.join(self.temp.name, "missing-mount")
+        with patch.dict(os.environ, {"ITOPS_BACKUP_TARGET": missing_target}):
+            failed_copy = app.backup_database()
+        failure = app.q(
+            "SELECT status,error FROM backup_copies WHERE backup_name=?",
+            (os.path.basename(failed_copy),),
+        )[0]
+        self.assertEqual(failure["status"], "Failed")
+        self.assertIn("existing directory", failure["error"])
 
 
 if __name__ == "__main__":

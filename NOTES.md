@@ -1,0 +1,7 @@
+- Run `python3 app.py notify-due` daily from cron; no in-process scheduler is added.
+- SMTP uses `ITOPS_SMTP_*`; missing SMTP configuration stores reminders in the admin-visible outbox.
+- Owners are resolved by task owner name/username or fault requester account; missing emails remain visible in the outbox.
+- Fault requests default to a three-day due date; task and fault escalation thresholds default to three days after due.
+- Off-site copies use an existing directory named by `ITOPS_BACKUP_TARGET`; the app will not create a missing mount point.
+- Asset assignment/location changes require a reason; initial values are recorded as inventory-entry events.
+- Tier 2 features (warranty/lease, signatures, QR labels, replacement planning, cost trends, and repeat-failure analysis) remain deferred; no package is added.

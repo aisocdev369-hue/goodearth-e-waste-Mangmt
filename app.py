@@ -12,8 +12,11 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import smtplib
 import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -21,6 +24,7 @@ import zipfile
 from contextlib import closing
 from html import escape
 from http.cookies import CookieError, SimpleCookie
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DATA = os.path.abspath(os.environ.get("ITOPS_DATA", "./data"))
@@ -109,6 +113,38 @@ def field_changes(before, after):
     }
 
 
+def record_asset_transfer(asset_id, field_name, before, after, actor, reason):
+    occurred_at = now_text()
+    details = {
+        "field": field_name,
+        "from": before,
+        "to": after,
+        "reason": reason,
+    }
+    with closing(connect()) as con:
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            cursor = con.execute(
+                "INSERT INTO asset_transfer_events("
+                "asset_id,field_name,from_value,to_value,actor_id,actor_name,occurred_at,reason) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (asset_id, field_name, before, after, actor["id"], actor["username"], occurred_at, reason),
+            )
+            event_id = cursor.lastrowid
+            con.execute(
+                "INSERT INTO audit_log(actor_id,actor_name,action,entity,entity_id,details,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    actor["id"], actor["username"], "asset-transfer", "asset-transfer",
+                    str(event_id), json.dumps(details, ensure_ascii=False), occurred_at,
+                ),
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+
+
 def table_exists(con, name):
     return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
@@ -117,6 +153,78 @@ def ensure_column(con, table, column, declaration):
     columns = {row["name"] for row in con.execute(f"PRAGMA table_info({table})")}
     if column not in columns:
         con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_migrations():
+    con = connect()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations("
+            "version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL)"
+        )
+        if not con.execute("SELECT 1 FROM schema_migrations WHERE version=1").fetchone():
+            ensure_column(con, "users", "email", "TEXT NOT NULL DEFAULT ''")
+            ensure_column(con, "fault_requests", "due_on", "TEXT NOT NULL DEFAULT ''")
+            statements = (
+                "CREATE TABLE IF NOT EXISTS notification_outbox("
+                "id INTEGER PRIMARY KEY,item_type TEXT NOT NULL,item_id INTEGER NOT NULL,"
+                "due_date TEXT NOT NULL,lead_time INTEGER NOT NULL,recipient TEXT NOT NULL DEFAULT '',"
+                "subject TEXT NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL,"
+                "created_at TEXT NOT NULL,sent_at TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',"
+                "UNIQUE(item_type,item_id,due_date,lead_time))",
+                "CREATE INDEX IF NOT EXISTS idx_notification_status ON notification_outbox(status,created_at)",
+                "CREATE TABLE IF NOT EXISTS asset_transfer_events("
+                "id INTEGER PRIMARY KEY,asset_id INTEGER NOT NULL,field_name TEXT NOT NULL,"
+                "from_value TEXT NOT NULL,to_value TEXT NOT NULL,actor_id INTEGER,actor_name TEXT NOT NULL,"
+                "occurred_at TEXT NOT NULL,reason TEXT NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS idx_asset_transfer_events ON asset_transfer_events(asset_id,occurred_at)",
+                "CREATE TRIGGER IF NOT EXISTS asset_transfer_events_no_update "
+                "BEFORE UPDATE ON asset_transfer_events BEGIN "
+                "SELECT RAISE(ABORT,'asset transfer events are append-only'); END",
+                "CREATE TRIGGER IF NOT EXISTS asset_transfer_events_no_delete "
+                "BEFORE DELETE ON asset_transfer_events BEGIN "
+                "SELECT RAISE(ABORT,'asset transfer events are append-only'); END",
+                "CREATE TABLE IF NOT EXISTS backup_copies("
+                "backup_name TEXT PRIMARY KEY,target TEXT NOT NULL,checksum TEXT NOT NULL,"
+                "status TEXT NOT NULL,created_at TEXT NOT NULL,error TEXT NOT NULL DEFAULT '')",
+            )
+            for statement in statements:
+                con.execute(statement)
+            defaults = (
+                ("reminder_lead_days", "30,14,7,0"),
+                ("task_escalation_days", "3"),
+                ("fault_due_days", "3"),
+                ("fault_escalation_days", "3"),
+            )
+            con.executemany("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", defaults)
+            for row in con.execute(
+                "SELECT id,created_at FROM fault_requests WHERE due_on=''"
+            ).fetchall():
+                try:
+                    created = dt.date.fromisoformat(row["created_at"][:10])
+                except ValueError:
+                    created = dt.date.today()
+                due_on = created + dt.timedelta(days=3)
+                con.execute("UPDATE fault_requests SET due_on=? WHERE id=?", (str(due_on), row["id"]))
+            con.execute(
+                "INSERT INTO schema_migrations(version,name,applied_at) VALUES(1,?,?)",
+                ("notifications-transfers-backups", now_text()),
+            )
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 
 def backup_database(path=None):
@@ -133,20 +241,36 @@ def backup_database(path=None):
     try:
         with closing(sqlite3.connect(DB, timeout=15)) as src, closing(sqlite3.connect(database_copy)) as dst, src, dst:
             src.backup(dst)
+        entries = [("itops.db", database_copy)]
+        for directory, prefix in (
+            (os.path.join(DATA, "certificates"), "certificates"),
+            (os.path.join(DATA, "asset-files"), "asset-files"),
+        ):
+            for root, _dirs, files in os.walk(directory):
+                for filename in files:
+                    full_path = os.path.join(root, filename)
+                    relative = os.path.relpath(full_path, directory)
+                    entries.append((os.path.join(prefix, relative).replace(os.sep, "/"), full_path))
+        with closing(sqlite3.connect(database_copy)) as snapshot:
+            table_names = [
+                row[0] for row in snapshot.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                )
+            ]
+            row_counts = {
+                name: snapshot.execute(f'SELECT COUNT(*) FROM "{name.replace(chr(34), chr(34) * 2)}"').fetchone()[0]
+                for name in table_names
+            }
+        manifest = {
+            "version": 1,
+            "database_sha256": sha256_file(database_copy),
+            "table_counts": row_counts,
+            "files": {name: sha256_file(source) for name, source in entries if name != "itops.db"},
+        }
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.write(database_copy, "itops.db")
-            certificate_dir = os.path.join(DATA, "certificates")
-            for root, _dirs, files in os.walk(certificate_dir):
-                for filename in files:
-                    full_path = os.path.join(root, filename)
-                    relative = os.path.relpath(full_path, certificate_dir)
-                    archive.write(full_path, os.path.join("certificates", relative))
-            asset_files_dir = os.path.join(DATA, "asset-files")
-            for root, _dirs, files in os.walk(asset_files_dir):
-                for filename in files:
-                    full_path = os.path.join(root, filename)
-                    relative = os.path.relpath(full_path, asset_files_dir)
-                    archive.write(full_path, os.path.join("asset-files", relative))
+            for name, source in entries:
+                archive.write(source, name)
+            archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True))
     except Exception:
         if os.path.exists(path):
             os.remove(path)
@@ -158,7 +282,362 @@ def backup_database(path=None):
     backups = [name for name in list_backups() if not name.startswith("itops-pre-upgrade-")]
     for old in backups[:-30]:
         os.remove(os.path.join(DATA, "backups", old))
+    record_offsite_copy(path)
     return path
+
+
+def record_offsite_copy(path):
+    backup_name = os.path.basename(path)
+    target = os.environ.get("ITOPS_BACKUP_TARGET", "").strip()
+    checksum = sha256_file(path)
+    status, error = "Not configured", ""
+    if target:
+        temporary = ""
+        try:
+            if not os.path.isdir(target):
+                raise OSError("Configured backup target is not an existing directory or mounted volume.")
+            descriptor, temporary = tempfile.mkstemp(prefix=".itops-backup-", dir=target)
+            os.close(descriptor)
+            shutil.copyfile(path, temporary)
+            if sha256_file(temporary) != checksum:
+                raise OSError("Off-site copy checksum does not match the local backup.")
+            os.replace(temporary, os.path.join(target, backup_name))
+            status = "Copied"
+        except OSError as err:
+            status, error = "Failed", str(err)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.remove(temporary)
+    run(
+        "INSERT INTO backup_copies(backup_name,target,checksum,status,created_at,error) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(backup_name) DO UPDATE SET "
+        "target=excluded.target,checksum=excluded.checksum,status=excluded.status,"
+        "created_at=excluded.created_at,error=excluded.error",
+        (backup_name, target, checksum, status, now_text(), error),
+    )
+    add_audit(
+        None, "system", "offsite-backup", "backup", backup_name,
+        {"target": target, "checksum": checksum, "status": status, "error": error},
+    )
+    return status, error
+
+
+def restore_test():
+    backups = [
+        name for name in list_backups()
+        if name.endswith(".zip") and not name.startswith("itops-pre-upgrade-")
+    ]
+    report = {
+        "created_at": now_text(),
+        "backup": backups[-1] if backups else "",
+        "passed": False,
+        "checks": {},
+        "errors": [],
+    }
+    if not backups:
+        report["errors"].append("No ZIP backup is available.")
+    else:
+        archive_path = os.path.join(DATA, "backups", backups[-1])
+        try:
+            with zipfile.ZipFile(archive_path) as archive:
+                bad_member = archive.testzip()
+                if bad_member:
+                    raise ValueError(f"Backup CRC check failed for {bad_member}.")
+                database_data = archive.read("itops.db")
+                manifest_data = (
+                    json.loads(archive.read("manifest.json"))
+                    if "manifest.json" in archive.namelist() else None
+                )
+                file_hashes = {}
+                for name in archive.namelist():
+                    if name.startswith(("certificates/", "asset-files/")):
+                        file_hashes[name] = hashlib.sha256(archive.read(name)).hexdigest()
+                report["checks"]["archive_crc"] = "passed"
+                report["checks"]["file_sha256"] = file_hashes
+                if not manifest_data:
+                    raise ValueError("Backup manifest is missing; checksums and row counts cannot be verified.")
+                expected_files = manifest_data.get("files", {})
+                if file_hashes != expected_files:
+                    raise ValueError("Uploaded-file checksums do not match the backup manifest.")
+                if hashlib.sha256(database_data).hexdigest() != manifest_data.get("database_sha256"):
+                    raise ValueError("Database checksum does not match the backup manifest.")
+                report["checks"]["manifest_checksums"] = "passed"
+                with tempfile.TemporaryDirectory(prefix="itops-restore-test-") as scratch:
+                    scratch_db = os.path.join(scratch, "itops.db")
+                    with open(scratch_db, "wb") as destination:
+                        destination.write(database_data)
+                    with closing(sqlite3.connect(scratch_db)) as restored:
+                        integrity = restored.execute("PRAGMA integrity_check").fetchone()[0]
+                        if integrity != "ok":
+                            raise ValueError(f"Restored database integrity check failed: {integrity}.")
+                        table_names = [
+                            row[0] for row in restored.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                            )
+                        ]
+                        counts = {
+                            name: restored.execute(
+                                f'SELECT COUNT(*) FROM "{name.replace(chr(34), chr(34) * 2)}"'
+                            ).fetchone()[0]
+                            for name in table_names
+                        }
+                        if counts != manifest_data.get("table_counts", {}):
+                            raise ValueError("Restored table row counts do not match the backup manifest.")
+                    report["checks"]["database_integrity"] = integrity
+                    report["checks"]["table_row_counts"] = counts
+                    report["checks"]["table_counts"] = "passed"
+            report["passed"] = True
+        except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, json.JSONDecodeError) as err:
+            report["errors"].append(str(err))
+
+    report_name = "restore-test-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + ".json"
+    report_path = os.path.join(DATA, "backups", report_name)
+    with open(report_path, "w", encoding="utf-8") as destination:
+        json.dump(report, destination, indent=2, sort_keys=True)
+        destination.write("\n")
+    add_audit(
+        None, "system", "restore-test", "backup", report["backup"],
+        {"passed": report["passed"], "report": report_name, "errors": report["errors"]},
+    )
+    return report_path, report["passed"]
+
+
+def setting_value(key, default=""):
+    rows = q("SELECT value FROM settings WHERE key=?", (key,))
+    return rows[0]["value"] if rows else default
+
+
+def reminder_leads():
+    values = [part.strip() for part in setting_value("reminder_lead_days", "30,14,7,0").split(",")]
+    try:
+        leads = sorted({int(value) for value in values})
+    except ValueError:
+        raise ValueError("Reminder lead days must be comma-separated whole numbers.") from None
+    if not leads or 0 not in leads or any(value < 0 or value > 365 for value in leads):
+        raise ValueError("Reminder lead days must include 0 and stay between 0 and 365.")
+    return leads
+
+
+def smtp_configuration():
+    host = os.environ.get("ITOPS_SMTP_HOST", "").strip()
+    sender = os.environ.get("ITOPS_SMTP_FROM", "").strip()
+    if not host or not sender:
+        return None
+    try:
+        port = int(os.environ.get("ITOPS_SMTP_PORT", "587"))
+    except ValueError:
+        raise ValueError("ITOPS_SMTP_PORT must be a valid port number.") from None
+    if port < 1 or port > 65535:
+        raise ValueError("ITOPS_SMTP_PORT must be between 1 and 65535.")
+    return {
+        "host": host,
+        "port": port,
+        "sender": sender,
+        "username": os.environ.get("ITOPS_SMTP_USER", ""),
+        "password": os.environ.get("ITOPS_SMTP_PASSWORD", ""),
+        "starttls": os.environ.get("ITOPS_SMTP_STARTTLS", "1").strip().lower() not in ("0", "false", "no"),
+    }
+
+
+def deliver_notification(notification_id):
+    rows = q("SELECT * FROM notification_outbox WHERE id=?", (notification_id,))
+    if not rows:
+        raise ValueError("Notification was not found.")
+    notification = rows[0]
+    config = smtp_configuration()
+    if not config:
+        run(
+            "UPDATE notification_outbox SET status='Outbox',error=? WHERE id=?",
+            ("SMTP is not configured.", notification_id),
+        )
+        return "Outbox"
+    recipients = [part.strip() for part in notification["recipient"].split(",") if part.strip()]
+    if not recipients:
+        run(
+            "UPDATE notification_outbox SET status='Outbox',error=? WHERE id=?",
+            ("No owner email address is configured.", notification_id),
+        )
+        return "Outbox"
+    message = EmailMessage()
+    message["Subject"] = notification["subject"]
+    message["From"] = config["sender"]
+    message["To"] = ", ".join(recipients)
+    message.set_content(notification["body"])
+    try:
+        with smtplib.SMTP(config["host"], config["port"], timeout=15) as server:
+            server.ehlo()
+            if config["starttls"]:
+                server.starttls()
+                server.ehlo()
+            if config["username"]:
+                server.login(config["username"], config["password"])
+            refused = server.send_message(message)
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
+    except (OSError, smtplib.SMTPException, ValueError) as err:
+        run(
+            "UPDATE notification_outbox SET status='Failed',error=? WHERE id=?",
+            (str(err)[:500], notification_id),
+        )
+        add_audit(
+            None, "system", "notification-failed", "notification", notification_id,
+            {"item_type": notification["item_type"], "error": str(err)[:500]},
+        )
+        return "Failed"
+    sent_at = now_text()
+    run(
+        "UPDATE notification_outbox SET status='Sent',sent_at=?,error='' WHERE id=?",
+        (sent_at, notification_id),
+    )
+    add_audit(
+        None, "system", "notification-sent", "notification", notification_id,
+        {"item_type": notification["item_type"], "recipient": recipients},
+    )
+    return "Sent"
+
+
+def queue_notification(item_type, item_id, due_date, lead_time, recipients, subject, body):
+    recipient = ",".join(dict.fromkeys(recipients))
+    existing = q(
+        "SELECT id,status FROM notification_outbox "
+        "WHERE item_type=? AND item_id=? AND due_date=? AND lead_time=?",
+        (item_type, item_id, due_date, lead_time),
+    )
+    if existing:
+        if existing[0]["status"] in ("Outbox", "Pending"):
+            return deliver_notification(existing[0]["id"])
+        return "Duplicate"
+    config = smtp_configuration()
+    status = "Pending" if config and recipient else "Outbox"
+    error = "" if status == "Pending" else (
+        "SMTP is not configured." if not config else "No owner email address is configured."
+    )
+    ident, _ = run(
+        "INSERT OR IGNORE INTO notification_outbox("
+        "item_type,item_id,due_date,lead_time,recipient,subject,body,status,created_at,error) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (item_type, item_id, due_date, lead_time, recipient, subject, body, status, now_text(), error),
+    )
+    if not ident:
+        return "Duplicate"
+    add_audit(
+        None, "system", "notification-queued", "notification", ident,
+        {"item_type": item_type, "item_id": item_id, "due_date": due_date, "lead_time": lead_time},
+    )
+    return deliver_notification(ident) if status == "Pending" else "Outbox"
+
+
+def user_emails_for_owner(owner, assignees="[]"):
+    rows = q("SELECT id,username,full_name,email FROM users WHERE status='Active' AND email!=''")
+    owner_key = owner.strip().casefold()
+    selected_ids = set(stored_list(assignees))
+    return list(dict.fromkeys(
+        row["email"].strip()
+        for row in rows
+        if row["email"].strip() and (
+            str(row["id"]) in selected_ids
+            or owner_key in (row["username"].casefold(), row["full_name"].casefold(), row["email"].casefold())
+        )
+    ))
+
+
+def admin_emails():
+    configured = [
+        value.strip() for value in os.environ.get("ITOPS_NOTIFICATION_ADMIN", "").split(",")
+        if value.strip()
+    ]
+    configured.extend(
+        row["email"].strip()
+        for row in q("SELECT email FROM users WHERE role='Admin' AND status='Active' AND email!=''")
+    )
+    return list(dict.fromkeys(configured))
+
+
+def run_due_notifications():
+    today = dt.date.today()
+    leads = reminder_leads()
+    counts = {"Sent": 0, "Outbox": 0, "Failed": 0, "Duplicate": 0}
+
+    pending = q("SELECT id FROM notification_outbox WHERE status='Outbox' AND recipient!=''")
+    for row in pending:
+        result = deliver_notification(row["id"])
+        counts[result] = counts.get(result, 0) + 1
+
+    tasks = q(
+        "SELECT id,title,next_due,owner,assignees FROM task "
+        "WHERE active='Yes' AND COALESCE(archived_at,'')=''"
+    )
+    faults = q(
+        "SELECT f.id,f.title,f.due_on,f.requester_id,u.email FROM fault_requests f "
+        "LEFT JOIN users u ON u.id=f.requester_id WHERE f.status IN ('Open','In progress')"
+    )
+    for item_type, items in (("maintenance-task", tasks), ("fault-request", faults)):
+        for item in items:
+            raw_date = item["next_due"] if item_type == "maintenance-task" else item["due_on"]
+            try:
+                due_date = dt.date.fromisoformat(raw_date or "")
+            except ValueError:
+                continue
+            days_until = (due_date - today).days
+            for lead in leads:
+                if days_until != lead:
+                    continue
+                if item_type == "maintenance-task":
+                    recipients = user_emails_for_owner(item["owner"] or "", item["assignees"])
+                    title = item["title"]
+                    body = f"Maintenance task '{title}' is due on {due_date}."
+                    item_id = item["id"]
+                else:
+                    recipients = [item["email"]] if item["email"] else []
+                    title = item["title"]
+                    body = f"Fault request '{title}' is due on {due_date}."
+                    item_id = item["id"]
+                result = queue_notification(
+                    item_type, item_id, str(due_date), lead, recipients,
+                    f"GoodEarth: due in {lead} days - {title}", body,
+                )
+                counts[result] = counts.get(result, 0) + 1
+
+    task_escalation_days = int(setting_value("task_escalation_days", "3"))
+    fault_escalation_days = int(setting_value("fault_escalation_days", "3"))
+    admin_recipients = admin_emails()
+    for task in tasks:
+        try:
+            due_date = dt.date.fromisoformat(task["next_due"] or "")
+        except ValueError:
+            continue
+        days_overdue = (today - due_date).days
+        if days_overdue < task_escalation_days:
+            continue
+        owner = user_emails_for_owner(task["owner"] or "", task["assignees"])
+        for recipient_type, recipients in (("owner", owner), ("admin", admin_recipients)):
+            result = queue_notification(
+                f"task-escalation-{recipient_type}", task["id"], str(due_date),
+                -task_escalation_days, recipients,
+                f"GoodEarth: overdue maintenance - {task['title']}",
+                f"Maintenance task '{task['title']}' is {days_overdue} days overdue.",
+            )
+            counts[result] = counts.get(result, 0) + 1
+    for fault in faults:
+        try:
+            due_date = dt.date.fromisoformat(fault["due_on"] or "")
+        except ValueError:
+            continue
+        days_overdue = (today - due_date).days
+        if days_overdue < fault_escalation_days:
+            continue
+        requester_email = [fault["email"]] if fault["email"] else []
+        for recipient_type, recipients in (("owner", requester_email), ("admin", admin_recipients)):
+            result = queue_notification(
+                f"fault-escalation-{recipient_type}", fault["id"], str(due_date),
+                -fault_escalation_days, recipients,
+                f"GoodEarth: overdue fault request - {fault['title']}",
+                f"Fault request '{fault['title']}' remains open {days_overdue} days after its due date.",
+            )
+            counts[result] = counts.get(result, 0) + 1
+
+    add_audit(None, "system", "run-notifications", "notification", "", counts)
+    return counts
 
 
 def setup():
@@ -314,6 +793,7 @@ def setup():
                     "UPDATE task SET asset_ids=? WHERE id=?",
                     (json.dumps([str(row["asset_id"])]), row["id"]),
                 )
+    run_migrations()
 
 
 def make_password_hash(password, salt=None):
@@ -385,6 +865,10 @@ def list_backups():
 
 def e(value):
     return escape(str(value if value is not None else ""), quote=True)
+
+
+def valid_email(value):
+    return bool(re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", value))
 
 
 def field(name, label, kind="text", value="", required=False, choices=(), extra=""):
@@ -1242,7 +1726,11 @@ class App(BaseHTTPRequestHandler):
             if role in ("Admin", "IT Engineer", "Department User"):
                 nav_items.append(("/requests", "Requests"))
             if role == "Admin":
-                nav_items += [("/admin/users", "Users"), ("/admin/settings", "Settings"), ("/admin/backups", "Backups"), ("/admin/audit", "Audit log")]
+                nav_items += [
+                    ("/admin/users", "Users"), ("/admin/settings", "Settings"),
+                    ("/admin/notifications", "Notifications"), ("/admin/backups", "Backups"),
+                    ("/admin/audit", "Audit log"),
+                ]
             nav = "".join(f"<a href='{e(path)}'>{e(label)}</a>" for path, label in nav_items)
             identity = (
                 f"<div class='identity'>{e(user['full_name'])}<br>{e(role)}"
@@ -1428,6 +1916,8 @@ class App(BaseHTTPRequestHandler):
             return self.users_page(user)
         if path == "/admin/settings":
             return self.settings_page(user)
+        if path == "/admin/notifications":
+            return self.notifications_page(user)
         if path == "/admin/audit":
             return self.audit_page(user, args)
         if path == "/admin/backups":
@@ -1460,6 +1950,7 @@ class App(BaseHTTPRequestHandler):
             + csrf_field
             + field("username", "Username", required=True, extra=" minlength='2' maxlength='40' pattern='[A-Za-z0-9][A-Za-z0-9_.-]{1,39}'")
             + field("full_name", "Full name", required=True)
+            + field("email", "Email for due notifications", "email")
             + field("department", "Department", required=True, choices=self.departments())
             + field("password", "Password", "password", required=True, extra=" minlength='12' autocomplete='new-password'")
             + field("confirm", "Confirm password", "password", required=True, extra=" minlength='12' autocomplete='new-password'")
@@ -1502,21 +1993,24 @@ class App(BaseHTTPRequestHandler):
         if path == "/register":
             username = fields.get("username", "").strip().lower()
             full_name = fields.get("full_name", "").strip()
+            email_address = fields.get("email", "").strip()
             department = fields.get("department", "").strip()
             password = fields.get("password", "")
             if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,39}", username):
                 raise ValueError("Username must be 2-40 characters using letters, numbers, dot, underscore, or hyphen.")
             if not full_name or len(full_name) > 100 or not department or len(department) > 100:
                 raise ValueError("Enter a full name and department (100 characters maximum).")
+            if email_address and (len(email_address) > 254 or not valid_email(email_address)):
+                raise ValueError("Enter a valid notification email address.")
             validate_password(password)
             if not hmac.compare_digest(password, fields.get("confirm", "")):
                 raise ValueError("Passwords do not match.")
             salt, digest = make_password_hash(password)
             try:
                 run(
-                    "INSERT INTO users(username,password_hash,salt,full_name,department,role,status,created_at) "
-                    "VALUES(?,?,?,?,?,'Department User','Pending',?)",
-                    (username, digest, salt, full_name, department, now_text()),
+                    "INSERT INTO users(username,password_hash,salt,full_name,department,role,status,created_at,email) "
+                    "VALUES(?,?,?,?,?,'Department User','Pending',?,?)",
+                    (username, digest, salt, full_name, department, now_text(), email_address),
                 )
             except sqlite3.IntegrityError:
                 raise ValueError("That username is already registered.") from None
@@ -1618,6 +2112,8 @@ class App(BaseHTTPRequestHandler):
             return self.reset_user_password(fields, user)
         if path == "/admin/settings":
             return self.save_settings(fields, user)
+        if path == "/admin/notifications/retry":
+            return self.retry_notification(fields, user)
         if path == "/admin/backup":
             backup_database()
             add_audit(user["id"], user["username"], "create-backup", "backup", "", {})
@@ -1879,6 +2375,17 @@ class App(BaseHTTPRequestHandler):
                 ["Type", "Record", "Date", "Status"],
                 [[e(row["kind"]), e(row["description"]), e(row["when_date"]), e(row["state"])] for row in history],
             )
+            transfers = q(
+                "SELECT * FROM asset_transfer_events WHERE asset_id=? ORDER BY occurred_at DESC,id DESC",
+                (asset_id,),
+            )
+            body += "<h2>Asset transfer history</h2>" + table(
+                ["When (UTC)", "Field", "From", "To", "Changed by", "Reason"],
+                [[
+                    e(row["occurred_at"]), e(row["field_name"]), e(row["from_value"]),
+                    e(row["to_value"]), e(row["actor_name"]), e(row["reason"]),
+                ] for row in transfers],
+            )
         return self.page("Asset inventory", body, user)
 
     def asset_import_template(self, user):
@@ -2073,6 +2580,10 @@ class App(BaseHTTPRequestHandler):
                 "assigned_to", "Assigned to", value=current_assignee,
                 choices=user_choices,
             )
+            + (
+                field("transfer_reason", "Reason for assignment or location change", extra=" maxlength='500'")
+                if row else ""
+            )
             + field("manufacturer", "Manufacturer", value=data.get("manufacturer", ""))
             + field("model", "Model", value=data.get("model", ""))
             + field("operating_system", "Operating system", value=data.get("operating_system", ""))
@@ -2122,6 +2633,9 @@ class App(BaseHTTPRequestHandler):
         asset_id = self.positive_id(fields["id"], "Asset") if fields.get("id") else None
         if q("SELECT id FROM assets WHERE asset_tag=? AND id!=COALESCE(?,0)", (tag, asset_id)):
             raise ValueError("That asset tag is already in use.")
+        existing = q("SELECT * FROM assets WHERE id=?", (asset_id,)) if asset_id else []
+        if asset_id and not existing:
+            raise ValueError("Asset was not found.")
         uploaded = files.get("attachment", ("", b"", ""))
         upload_data = uploaded[1]
         if upload_data:
@@ -2145,10 +2659,14 @@ class App(BaseHTTPRequestHandler):
             fields.get("condition", "")[:50], fields.get("cost", "")[:50],
             fields.get("purchase_date", "")[:30],
         )
+        changed_fields = (
+            ("assigned_to", existing[0]["assigned_to"], values[7]),
+            ("location", existing[0]["location"], values[5]),
+        ) if existing else ()
+        transfer_reason = fields.get("transfer_reason", "").strip()[:500]
+        if any(before != after for _name, before, after in changed_fields) and not transfer_reason:
+            raise ValueError("Enter a reason for changing an asset assignment or location.")
         if fields.get("id"):
-            existing = q("SELECT * FROM assets WHERE id=?", (asset_id,))
-            if not existing:
-                raise ValueError("Asset was not found.")
             old_attachment = existing[0]["attachment_file"]
             run(
                 "UPDATE assets SET asset_tag=?,name=?,category=?,serial=?,department=?,location=?,status=?,assigned_to=?,"
@@ -2168,6 +2686,16 @@ class App(BaseHTTPRequestHandler):
             old_attachment = ""
             action = "create"
             details = dict(zip(names, values))
+        if existing:
+            for field_name, before, after in changed_fields:
+                if before != after:
+                    record_asset_transfer(asset_id, field_name, before, after, user, transfer_reason)
+        else:
+            for field_name, after in (("assigned_to", values[7]), ("location", values[5])):
+                if after:
+                    record_asset_transfer(
+                        asset_id, field_name, "", after, user, "Initial inventory entry",
+                    )
         if upload_data:
             stored_name, original_name = self.save_asset_file(uploaded)
             run(
@@ -3132,21 +3660,29 @@ class App(BaseHTTPRequestHandler):
             ):
                 raise ValueError("Select an active inventory asset from your department.")
         location = fields.get("location", "").strip()[:150]
+        created_at = now_text()
         if kind == "fault":
+            try:
+                due_days = int(setting_value("fault_due_days", "3"))
+            except ValueError:
+                raise ValueError("Fault due-day settings are invalid; ask an Admin to review Settings.") from None
+            due_on = str(dt.date.today() + dt.timedelta(days=due_days))
             ident, _ = run(
-                "INSERT INTO fault_requests(requester_id,department,asset_id,title,description,location,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (user["id"], user["department"], asset_id, title, description[:2000], location, now_text(), now_text()),
+                "INSERT INTO fault_requests(requester_id,department,asset_id,title,description,location,due_on,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (user["id"], user["department"], asset_id, title, description[:2000], location,
+                 due_on, created_at, created_at),
             )
         else:
             ident, _ = run(
                 "INSERT INTO pickup_requests(requester_id,department,asset_id,item,description,location,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
-                (user["id"], user["department"], asset_id, item, description[:2000], location, now_text(), now_text()),
+                (user["id"], user["department"], asset_id, item, description[:2000], location, created_at, created_at),
             )
         add_audit(
             user["id"], user["username"], "create", f"{kind}-request", ident,
-            {"department": user["department"], "summary": title if kind == "fault" else item, "asset_id": asset_id},
+            {"department": user["department"], "summary": title if kind == "fault" else item,
+             "asset_id": asset_id, "due_on": due_on if kind == "fault" else None},
         )
         return self.redirect("/requests?message=Request+submitted")
 
@@ -3201,7 +3737,11 @@ class App(BaseHTTPRequestHandler):
         fault_rows = []
         for row in faults:
             actions = self.request_status_form(user, "fault", row["id"], row["status"]) if user["role"] in ("Admin", "IT Engineer") else status_badge(row["status"])
-            fault_rows.append([e(row["created_at"][:10]), e(row["department"]), e(row["title"]), e(row["description"]), e(row["location"]), status_badge(row["status"]), actions])
+            fault_rows.append([
+                e(row["created_at"][:10]), e(row["department"]), e(row["title"]),
+                e(row["description"]), e(row["location"]), e(row["due_on"]),
+                status_badge(row["status"]), actions,
+            ])
         pickup_rows = []
         for row in pickups:
             actions = ""
@@ -3213,7 +3753,7 @@ class App(BaseHTTPRequestHandler):
             else:
                 actions = status_badge(row["status"])
             pickup_rows.append([e(row["created_at"][:10]), e(row["department"]), e(row["item"]), e(row["description"]), e(row["location"]), status_badge(row["status"]), actions])
-        return "<h2>Fault reports</h2>" + table(["Date", "Department", "Summary", "Description", "Location", "Status", "Action"], fault_rows) + "<h2>Pickup requests</h2>" + table(["Date", "Department", "Item", "Description", "Location", "Status", "Action"], pickup_rows)
+        return "<h2>Fault reports</h2>" + table(["Date", "Department", "Summary", "Description", "Location", "Due", "Status", "Action"], fault_rows) + "<h2>Pickup requests</h2>" + table(["Date", "Department", "Item", "Description", "Location", "Status", "Action"], pickup_rows)
 
     def request_status_form(self, user, kind, ident, current):
         choices = ("Open", "In progress", "Resolved", "Closed") if kind == "fault" else ("Pending", "Scheduled", "Collected", "Closed")
@@ -3305,6 +3845,7 @@ class App(BaseHTTPRequestHandler):
         )
         export_options = (
             f"<a href='/export?type=maintenance&amp;from={e(start)}&amp;to={e(end)}'>Maintenance CSV</a>"
+            f"<a href='/export?type=transfers&amp;from={e(start)}&amp;to={e(end)}'>Asset transfers CSV</a>"
             f"<a href='/export?type=ewaste&amp;from={e(start)}&amp;to={e(end)}'>E-waste CSV</a>"
             "<button type='button' class='secondary' data-eco-print>Print / Save PDF</button>"
         )
@@ -3333,7 +3874,16 @@ class App(BaseHTTPRequestHandler):
             start, end = self.report_period(args)
         except ValueError as err:
             return self.fail(str(err), user, title="Reports")
-        if args.get("type") == "ewaste":
+        if args.get("type") == "transfers":
+            rows = q(
+                "SELECT substr(occurred_at,1,10),asset_id,field_name,from_value,to_value,actor_name,reason "
+                "FROM asset_transfer_events WHERE substr(occurred_at,1,10) BETWEEN ? AND ? "
+                "ORDER BY occurred_at",
+                (start, end),
+            )
+            header = ["Date", "Asset ID", "Field", "From", "To", "Changed by", "Reason"]
+            filename = "asset-transfers.csv"
+        elif args.get("type") == "ewaste":
             rows = q(
                 "SELECT asset_tag,item,serial,department,reason,location,data_bearing,status,wipe_method,recycler,certificate,entry_date "
                 "FROM ewaste WHERE entry_date BETWEEN ? AND ? ORDER BY entry_date",
@@ -3354,7 +3904,7 @@ class App(BaseHTTPRequestHandler):
         writer.writerow(header)
         for row in rows:
             values = list(row)
-            if args.get("type") != "ewaste":
+            if args.get("type") == "maintenance":
                 values[4] = self.display_user_ids(values[4])
                 values[5] = self.display_values(values[5])
                 values[6] = self.display_values(values[6])
@@ -3373,6 +3923,7 @@ class App(BaseHTTPRequestHandler):
             + "<div class='grid'>"
             + field("username", "Username", required=True, extra=" maxlength='40' pattern='[a-z0-9][a-z0-9_.-]{1,39}'")
             + field("full_name", "Name", required=True, extra=" maxlength='100'")
+            + field("email", "Email for notifications", "email")
             + field(
                 "department", "Department", required=True,
                 choices=[("", "Choose a department...")] + [(value, value) for value in departments],
@@ -3394,6 +3945,7 @@ class App(BaseHTTPRequestHandler):
             edit = (
                 edit_start + f"<input type='hidden' name='id' value='{row['id']}'>"
                 + field("full_name", "Name", value=row["full_name"], required=True)
+                + field("email", "Email for notifications", "email", value=row["email"])
                 + field("department", "Department", value=row["department"], choices=choices)
                 + field("role", "Role", value=row["role"], choices=ROLES)
                 + field("status", "Account status", value=row["status"], choices=("Pending", "Active", "Disabled"))
@@ -3413,6 +3965,7 @@ class App(BaseHTTPRequestHandler):
                     )
                     + f"<input type='hidden' name='id' value='{row['id']}'>"
                     + f"<input type='hidden' name='full_name' value='{e(row['full_name'])}'>"
+                    + f"<input type='hidden' name='email' value='{e(row['email'])}'>"
                     + f"<input type='hidden' name='department' value='{e(row['department'])}'>"
                     + f"<input type='hidden' name='role' value='{e(row['role'])}'>"
                     + "<input type='hidden' name='status' value='Disabled'>"
@@ -3423,6 +3976,7 @@ class App(BaseHTTPRequestHandler):
                     form_start("/admin/users", user)
                     + f"<input type='hidden' name='id' value='{row['id']}'>"
                     + f"<input type='hidden' name='full_name' value='{e(row['full_name'])}'>"
+                    + f"<input type='hidden' name='email' value='{e(row['email'])}'>"
                     + f"<input type='hidden' name='department' value='{e(row['department'])}'>"
                     + f"<input type='hidden' name='role' value='{e(row['role'])}'>"
                     + "<input type='hidden' name='status' value='Disabled'>"
@@ -3433,33 +3987,37 @@ class App(BaseHTTPRequestHandler):
                     form_start("/admin/users", user)
                     + f"<input type='hidden' name='id' value='{row['id']}'>"
                     + f"<input type='hidden' name='full_name' value='{e(row['full_name'])}'>"
+                    + f"<input type='hidden' name='email' value='{e(row['email'])}'>"
                     + f"<input type='hidden' name='department' value='{e(row['department'])}'>"
                     + f"<input type='hidden' name='role' value='{e(row['role'])}'>"
                     + "<input type='hidden' name='status' value='Active'>"
                     + "<button class='secondary'>Reactivate user</button></form>"
                 )
             output.append([
-                e(row["username"]), e(row["full_name"]), e(row["department"]), e(row["role"]),
-                status_badge(row["status"]), edit + reset + lifecycle,
+                e(row["username"]), e(row["full_name"]), e(row["email"]), e(row["department"]),
+                e(row["role"]), status_badge(row["status"]), edit + reset + lifecycle,
             ])
         body = (
             "<div class='eco-page-actions'><button type='button' class='eco-drawer-trigger' "
             "data-eco-open='user-create-editor'>+ Add User</button></div>"
             + create_drawer
             + "<p>Pending registrations become active only after an Admin assigns a role and saves them.</p>"
-            + table(["Username", "Name", "Department", "Role", "Status", "Admin actions"], output)
+            + table(["Username", "Name", "Email", "Department", "Role", "Status", "Admin actions"], output)
         )
         return self.page("User accounts", body, user)
 
     def create_user(self, fields, actor):
         username = fields.get("username", "").strip().lower()
         full_name = fields.get("full_name", "").strip()
+        email_address = fields.get("email", "").strip()
         department = fields.get("department", "").strip()
         role, status = fields.get("role", ""), fields.get("status", "")
         if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,39}", username):
             raise ValueError("Use a 2-40 character username with letters, numbers, dot, underscore, or hyphen.")
         if not full_name or len(full_name) > 100:
             raise ValueError("Enter a full name (100 characters maximum).")
+        if email_address and (len(email_address) > 254 or not valid_email(email_address)):
+            raise ValueError("Enter a valid notification email address.")
         if not department or len(department) > 100 or department not in self.maintenance_departments():
             raise ValueError("Choose a department from the available department list.")
         if role not in ROLES or status not in ("Pending", "Active", "Disabled"):
@@ -3469,15 +4027,15 @@ class App(BaseHTTPRequestHandler):
         try:
             ident, _ = run(
                 "INSERT INTO users(username,password_hash,salt,full_name,department,role,status,"
-                "must_change_password,created_at,approved_by) VALUES(?,?,?,?,?,?,?,1,?,?)",
+                "must_change_password,created_at,approved_by,email) VALUES(?,?,?,?,?,?,?,1,?,?,?)",
                 (username, digest, salt, full_name, department, role, status, now_text(),
-                 actor["id"] if status == "Active" else None),
+                 actor["id"] if status == "Active" else None, email_address),
             )
         except sqlite3.IntegrityError:
             raise ValueError("That username is already registered.") from None
         add_audit(
             actor["id"], actor["username"], "create", "user", ident,
-            {"username": username, "department": department, "role": role, "status": status},
+            {"username": username, "department": department, "role": role, "status": status, "email": email_address},
         )
         body = (
             f"<p>Account <strong>{e(username)}</strong> was added with status {e(status)}.</p>"
@@ -3493,10 +4051,13 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("User was not found.")
         target = rows[0]
         full_name = fields.get("full_name", "").strip()
+        email_address = fields.get("email", target["email"]).strip()
         department = fields.get("department", "").strip()
         role, status = fields.get("role", ""), fields.get("status", "")
         if not full_name or role not in ROLES or status not in ("Pending", "Active", "Disabled"):
             raise ValueError("Enter a full name and choose a valid role and account status.")
+        if email_address and (len(email_address) > 254 or not valid_email(email_address)):
+            raise ValueError("Enter a valid notification email address.")
         if role == "Department User" and status == "Active" and not department:
             raise ValueError("Department Users need an assigned department before activation.")
         if department and department not in self.maintenance_departments():
@@ -3505,10 +4066,14 @@ class App(BaseHTTPRequestHandler):
             others = q("SELECT COUNT(*) AS n FROM users WHERE role='Admin' AND status='Active' AND id!=?", (ident,))[0]["n"]
             if not others:
                 raise ValueError("The last active Admin cannot be demoted or disabled.")
-        updates = {"full_name": full_name[:100], "department": department[:100], "role": role, "status": status}
+        updates = {
+            "full_name": full_name[:100], "email": email_address,
+            "department": department[:100], "role": role, "status": status,
+        }
         run(
-            "UPDATE users SET full_name=?,department=?,role=?,status=?,approved_by=? WHERE id=?",
-            (updates["full_name"], updates["department"], role, status, actor["id"] if status == "Active" else target["approved_by"], ident),
+            "UPDATE users SET full_name=?,email=?,department=?,role=?,status=?,approved_by=? WHERE id=?",
+            (updates["full_name"], updates["email"], updates["department"], role, status,
+             actor["id"] if status == "Active" else target["approved_by"], ident),
         )
         if status != "Active":
             run("DELETE FROM sessions WHERE user_id=?", (ident,))
@@ -3550,6 +4115,17 @@ class App(BaseHTTPRequestHandler):
                 "departments", "Department",
                 [value for value in settings.get("departments", "IT").splitlines() if value.strip()],
             )
+            + field(
+                "reminder_lead_days", "Reminder lead days (comma-separated)",
+                value=settings.get("reminder_lead_days", "30,14,7,0"), required=True,
+            )
+            + field("task_escalation_days", "Escalate overdue maintenance after (days)", "number",
+                    settings.get("task_escalation_days", "3"), True, extra=" min='1' max='365'")
+            + field("fault_due_days", "Fault request due after (days)", "number",
+                    settings.get("fault_due_days", "3"), True, extra=" min='1' max='365'")
+            + field("fault_escalation_days", "Escalate overdue faults after (days)", "number",
+                    settings.get("fault_escalation_days", "3"), True, extra=" min='1' max='365'")
+            + "<p class='muted'>SMTP is configured through ITOPS_SMTP_HOST, ITOPS_SMTP_FROM, and optional ITOPS_SMTP_USER / ITOPS_SMTP_PASSWORD. Set ITOPS_NOTIFICATION_ADMIN for an additional admin recipient.</p>"
             + "<button>Save settings</button></form>"
         )
         body = (
@@ -3571,13 +4147,36 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("Enter an organization name and at least one department.")
         if any(len(part) > 100 for part in departments):
             raise ValueError("Department names must be 100 characters or fewer.")
+        try:
+            raw_leads = fields.get("reminder_lead_days", setting_value("reminder_lead_days", "30,14,7,0"))
+            leads = sorted({int(part.strip()) for part in raw_leads.split(",")})
+            thresholds = {
+                key: int(fields.get(key, setting_value(key, "3")))
+                for key in ("task_escalation_days", "fault_due_days", "fault_escalation_days")
+            }
+        except ValueError:
+            raise ValueError("Enter valid whole-number reminder and escalation days.") from None
+        if not leads or 0 not in leads or any(value < 0 or value > 365 for value in leads):
+            raise ValueError("Reminder lead days must include 0 and stay between 0 and 365.")
+        if any(value < 1 or value > 365 for value in thresholds.values()):
+            raise ValueError("Escalation and fault due days must be between 1 and 365.")
         department_value = "\n".join(dict.fromkeys(departments))
         old = {row["key"]: row["value"] for row in q("SELECT key,value FROM settings")}
-        run("INSERT INTO settings(key,value) VALUES('organization',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (organization,))
-        run("INSERT INTO settings(key,value) VALUES('departments',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (department_value,))
+        updates = {
+            "organization": organization,
+            "departments": department_value,
+            "reminder_lead_days": ",".join(str(value) for value in leads),
+            **{key: str(value) for key, value in thresholds.items()},
+        }
+        with closing(connect()) as con, con:
+            con.executemany(
+                "INSERT INTO settings(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                updates.items(),
+            )
         add_audit(
             user["id"], user["username"], "update", "settings", "organization",
-            {"changes": field_changes(old, {"organization": organization, "departments": department_value})},
+            {"changes": field_changes(old, updates)},
         )
         return self.redirect("/admin/settings?message=Settings+saved")
 
@@ -3599,10 +4198,62 @@ class App(BaseHTTPRequestHandler):
         )
         return self.page("Audit log", body, user)
 
+    def notifications_page(self, user):
+        rows = q("SELECT * FROM notification_outbox ORDER BY created_at DESC,id DESC LIMIT 500")
+        output = []
+        for row in rows:
+            retry = ""
+            if row["status"] in ("Outbox", "Failed"):
+                retry = (
+                    form_start("/admin/notifications/retry", user)
+                    + f"<input type='hidden' name='id' value='{row['id']}'>"
+                    + "<button class='secondary'>Retry</button></form>"
+                )
+            output.append([
+                e(row["created_at"]), e(row["item_type"]), e(row["item_id"]),
+                e(row["due_date"]), e(row["lead_time"]), e(row["recipient"]),
+                e(row["subject"]), e(row["body"]), status_badge(row["status"]), e(row["error"]), retry,
+            ])
+        body = (
+            "<p>Scheduled reminders are sent by running <code>python3 app.py notify-due</code>. "
+            "Without SMTP configuration, notifications stay here in the outbox.</p>"
+            + table(
+                [
+                    "Created (UTC)", "Item", "ID", "Due", "Lead days", "Recipient",
+                    "Subject", "Message", "Status", "Error", "Action",
+                ],
+                output,
+            )
+        )
+        return self.page("Notification outbox", body, user)
+
+    def retry_notification(self, fields, user):
+        notification_id = self.positive_id(fields.get("id"), "Notification")
+        rows = q("SELECT status FROM notification_outbox WHERE id=?", (notification_id,))
+        if not rows:
+            raise ValueError("Notification was not found.")
+        if rows[0]["status"] not in ("Outbox", "Failed"):
+            raise ValueError("Only outbox or failed notifications can be retried.")
+        result = deliver_notification(notification_id)
+        add_audit(
+            user["id"], user["username"], "retry-notification", "notification", notification_id,
+            {"result": result},
+        )
+        return self.redirect("/admin/notifications?message=Notification+retry+processed")
+
     def backups_page(self, user):
         names = list_backups()
+        copies = {
+            row["backup_name"]: row
+            for row in q("SELECT * FROM backup_copies")
+        }
         rows = [
-            [e(name), e(str(os.path.getsize(os.path.join(DATA, "backups", name)))), f"<a href='/backup/download?name={urllib.parse.quote(name)}'>Download</a>"]
+            [
+                e(name), e(str(os.path.getsize(os.path.join(DATA, "backups", name)))),
+                e(copies[name]["status"] if name in copies else "Not recorded"),
+                e(copies[name]["checksum"] if name in copies else ""),
+                f"<a href='/backup/download?name={urllib.parse.quote(name)}'>Download</a>",
+            ]
             for name in names
         ]
         body = (
@@ -3616,8 +4267,8 @@ class App(BaseHTTPRequestHandler):
                 + "<button type='button' class='secondary' data-eco-print>Print / Save PDF</button>",
             )
             + "</div>"
-            + "<p>Backups contain the entire database, including account password hashes. Keep downloaded copies private.</p>"
-            + table(["Backup", "Bytes", "Action"], rows)
+            + "<p>Backups contain the entire database, including account password hashes. Keep downloaded copies private. Set ITOPS_BACKUP_TARGET to an existing mounted directory to keep an off-site copy.</p>"
+            + table(["Backup", "Bytes", "Off-site status", "SHA-256", "Action"], rows)
         )
         return self.page("Backups", body, user)
 
@@ -3637,8 +4288,18 @@ class App(BaseHTTPRequestHandler):
 def main(argv):
     setup()
     if argv == ["backup"]:
-        print(backup_database())
+        path = backup_database()
+        add_audit(None, "system", "create-backup", "backup", os.path.basename(path), {"path": path})
+        print(path)
         return 0
+    if argv == ["notify-due"]:
+        counts = run_due_notifications()
+        print(json.dumps(counts, sort_keys=True))
+        return 1 if counts.get("Failed", 0) else 0
+    if argv == ["restore-test"]:
+        report_path, passed = restore_test()
+        print(f"{'PASS' if passed else 'FAIL'}: {report_path}")
+        return 0 if passed else 1
     if argv[:1] == ["bootstrap-admin"]:
         bootstrap_admin()
         return 0
@@ -3651,7 +4312,9 @@ def main(argv):
         print(temporary)
         return 0
     if argv and argv != ["serve"]:
-        raise SystemExit("Usage: python3 app.py [serve|backup|bootstrap-admin|reset-admin [username]]")
+        raise SystemExit(
+            "Usage: python3 app.py [serve|backup|notify-due|restore-test|bootstrap-admin|reset-admin [username]]"
+        )
     server = ThreadingHTTPServer((HOST, PORT), App)
     server.daemon_threads = True
     print(f"GoodEarth EcoTechOps listening on {HOST}:{PORT}")

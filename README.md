@@ -82,6 +82,15 @@ The app stores uploaded recycler certificates in `data/certificates/` and asset 
 python3 app.py backup
 ```
 
+Tier 1 operations: Admin Settings controls reminder lead days (default 30, 14, 7, 0) and escalation timing. Configure `ITOPS_SMTP_HOST`, `ITOPS_SMTP_FROM`, and optional `ITOPS_SMTP_PORT`, `ITOPS_SMTP_USER`, `ITOPS_SMTP_PASSWORD`, and `ITOPS_SMTP_STARTTLS`; without SMTP, reminders appear in the Admin outbox. Set `ITOPS_BACKUP_TARGET` to an existing mounted directory for checksum-verified off-site copies. Asset assignment/location history is shown on each asset and in the Transfers CSV; CSV imports validate all rows before committing.
+
+Run these commands daily/when needed; `notify-due` is intended for daily scheduling:
+```sh
+python3 app.py notify-due
+python3 app.py backup
+python3 app.py restore-test
+```
+
 ## Security and operations
 
 This is intended for a small, trusted, single-host deployment. `http.server` is not a production-grade application server. Do not expose it directly to the public internet: use HTTPS at a reverse proxy, restrict network access with a firewall, and keep Codespaces port visibility private. Session cookies are marked Secure on non-loopback Codespaces hosts; local HTTP loopback is exempt so browser form tokens work during local testing. Set `ITOPS_COOKIE_SECURE=1` to force Secure cookies, or use `ITOPS_COOKIE_SECURE=0` only for local non-HTTPS testing. The Ubuntu systemd service binds to loopback and sets secure session cookies.
